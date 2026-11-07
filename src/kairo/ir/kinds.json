@@ -1,0 +1,182 @@
+{
+  "about": "Generic part kinds and the library names each EDA tool gives them. A kind with a symbol maps to that one symbol; a kind with none (a regulator, a chip) has no single symbol, and a design names the exact one. 'tested' means a test checks every name against the tool's own installed libraries; 'planned' means nothing is mapped yet and Kairo refuses the tool. Pin names are never kept here: they come from the library itself.",
+  "tools": {
+    "kicad": {
+      "status": "tested",
+      "tested_with": "KiCad 10.0 official libraries, by tests/integration/test_kinds_real.py",
+      "note": "Symbols as Library:Symbol, footprints as Library:Footprint."
+    },
+    "altium": {
+      "status": "planned",
+      "note": "Not mapped. No Altium library has been read by Kairo, and no fixture exists to test a mapping against."
+    },
+    "easyeda": {
+      "status": "planned",
+      "note": "Not mapped. No EasyEDA library has been read by Kairo, and no fixture exists to test a mapping against."
+    }
+  },
+  "kinds": {
+    "resistor": {
+      "kicad": {
+        "symbol": "Device:R",
+        "footprints": {
+          "0402": "Resistor_SMD:R_0402_1005Metric",
+          "0603": "Resistor_SMD:R_0603_1608Metric",
+          "0805": "Resistor_SMD:R_0805_2012Metric",
+          "1206": "Resistor_SMD:R_1206_3216Metric",
+          "2512": "Resistor_SMD:R_2512_6332Metric"
+        }
+      }
+    },
+    "capacitor": {
+      "kicad": {
+        "symbol": "Device:C",
+        "footprints": {
+          "0402": "Capacitor_SMD:C_0402_1005Metric",
+          "0603": "Capacitor_SMD:C_0603_1608Metric",
+          "0805": "Capacitor_SMD:C_0805_2012Metric",
+          "1206": "Capacitor_SMD:C_1206_3216Metric",
+          "1210": "Capacitor_SMD:C_1210_3225Metric"
+        }
+      }
+    },
+    "polarized_capacitor": {
+      "kicad": {
+        "symbol": "Device:C_Polarized",
+        "footprints": {
+          "3216": "Capacitor_Tantalum_SMD:CP_EIA-3216-18_Kemet-A",
+          "3528": "Capacitor_Tantalum_SMD:CP_EIA-3528-21_Kemet-B",
+          "7343": "Capacitor_Tantalum_SMD:CP_EIA-7343-31_Kemet-D"
+        }
+      }
+    },
+    "inductor": {
+      "kicad": {
+        "symbol": "Device:L",
+        "footprints": {
+          "0402": "Inductor_SMD:L_0402_1005Metric",
+          "0603": "Inductor_SMD:L_0603_1608Metric",
+          "0805": "Inductor_SMD:L_0805_2012Metric",
+          "1206": "Inductor_SMD:L_1206_3216Metric"
+        }
+      }
+    },
+    "ferrite_bead": {
+      "kicad": {
+        "symbol": "Device:FerriteBead",
+        "footprints": {
+          "0402": "Inductor_SMD:L_0402_1005Metric",
+          "0603": "Inductor_SMD:L_0603_1608Metric",
+          "0805": "Inductor_SMD:L_0805_2012Metric"
+        }
+      }
+    },
+    "led": {
+      "kicad": {
+        "symbol": "Device:LED",
+        "footprints": {
+          "0402": "LED_SMD:LED_0402_1005Metric",
+          "0603": "LED_SMD:LED_0603_1608Metric",
+          "0805": "LED_SMD:LED_0805_2012Metric",
+          "1206": "LED_SMD:LED_1206_3216Metric"
+        }
+      }
+    },
+    "diode": {
+      "kicad": {
+        "symbol": "Device:D",
+        "footprints": {
+          "SOD-123": "Diode_SMD:D_SOD-123",
+          "SOD-323": "Diode_SMD:D_SOD-323",
+          "SMA": "Diode_SMD:D_SMA",
+          "SMB": "Diode_SMD:D_SMB"
+        }
+      }
+    },
+    "schottky": {
+      "kicad": {
+        "symbol": "Device:D_Schottky",
+        "footprints": {
+          "SOD-123": "Diode_SMD:D_SOD-123",
+          "SOD-323": "Diode_SMD:D_SOD-323",
+          "SMA": "Diode_SMD:D_SMA",
+          "SMB": "Diode_SMD:D_SMB"
+        }
+      }
+    },
+    "zener": {
+      "kicad": {
+        "symbol": "Device:D_Zener",
+        "footprints": {
+          "SOD-123": "Diode_SMD:D_SOD-123",
+          "SOD-323": "Diode_SMD:D_SOD-323",
+          "SMA": "Diode_SMD:D_SMA"
+        }
+      }
+    },
+    "tvs": {
+      "kicad": {
+        "symbol": "Device:D_TVS",
+        "footprints": {
+          "SOD-123": "Diode_SMD:D_SOD-123",
+          "SMA": "Diode_SMD:D_SMA",
+          "SMB": "Diode_SMD:D_SMB"
+        }
+      }
+    },
+    "fuse": {
+      "kicad": {
+        "symbol": "Device:Fuse",
+        "footprints": {
+          "0603": "Fuse:Fuse_0603_1608Metric",
+          "1206": "Fuse:Fuse_1206_3216Metric"
+        }
+      }
+    },
+    "polyfuse": {
+      "kicad": {
+        "symbol": "Device:Polyfuse",
+        "footprints": {
+          "0603": "Fuse:Fuse_0603_1608Metric",
+          "1206": "Fuse:Fuse_1206_3216Metric"
+        }
+      }
+    },
+    "ldo": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol with the regulator's part number, or 'LDO 3.3V'"
+      }
+    },
+    "switching_regulator": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol with the regulator's part number, such as TPS54202"
+      }
+    },
+    "opamp": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol with the amplifier's part number, such as MCP6001"
+      }
+    },
+    "mcu": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol with the microcontroller's part number"
+      }
+    },
+    "connector": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol 'Conn_01x02' (one row of 2); a pin header is Connector:Conn_01xNN_Pin"
+      }
+    },
+    "chip": {
+      "kicad": {
+        "symbol": null,
+        "search": "find_symbol with the chip's part number"
+      }
+    }
+  }
+}

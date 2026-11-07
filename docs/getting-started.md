@@ -29,7 +29,9 @@ looked; it never reports a pass.
 
 ## Install
 
-Each release on the project's GitHub Releases page carries:
+No release is published yet: until one is, install [from
+source](#from-source). Each release on the project's GitHub Releases
+page will carry:
 
 - `kairo.mcpb`, the Claude Desktop extension, for every platform;
 - a wheel for each platform, `kairo_eda-<version>-<platform>.whl`, which

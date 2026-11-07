@@ -822,7 +822,12 @@ def verdict(saved: Path, index: LibraryIndex | None = None) -> dict[str, Any]:
                 netlist.read_text(encoding="utf-8"),
             )
         )
-        if "unverified" in expected:
+        if "unverified" in expected and not (last and last.get("written")):
+            # Nothing was written, so there is nothing to compare, and the
+            # libraries are not needed to say so.
+            checks["the unverified requirements are the expected ones"] = False
+            checks["each requirement got as far as the reference's"] = False
+        elif "unverified" in expected:
             # A check that cannot be shown must come back unverified, and
             # only those: a pass where the spec leaves a figure out, or an
             # unverified where Kairo has the formula, is a miss.

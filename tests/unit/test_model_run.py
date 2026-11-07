@@ -153,6 +153,11 @@ def test_a_model_that_times_out_ends_its_attempt_not_the_run(
     import asyncio
 
     module = harness()
+    # No library index, as on a CI runner: scoring an attempt that wrote
+    # nothing must not need one.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
     def hang(model: str, messages: list[Any], tools: list[Any]) -> Any:
         raise TimeoutError("timed out")

@@ -30,9 +30,11 @@ electronics without making numbers up:
 
 ## Install
 
-Releases carry a desktop extension (`kairo.mcpb`) and a wheel for
-Windows, macOS and Linux. You need [uv](https://docs.astral.sh/uv/) and
-[KiCad](https://www.kicad.org/download/) 10. See
+You need [uv](https://docs.astral.sh/uv/) and
+[KiCad](https://www.kicad.org/download/) 10. No release is published
+yet, so install from a clone of this repository, which also needs
+[Rust](https://rustup.rs/). Releases will carry a desktop extension
+(`kairo.mcpb`) and a wheel for Windows, macOS and Linux. See
 [docs/getting-started.md](docs/getting-started.md) for each client.
 
 Then ask for a circuit in your own words:
@@ -45,6 +47,8 @@ Then ask for a circuit in your own words:
   and their tiers.
 - [Board layout](docs/board-layout.md) and
   [router design](docs/router-design.md): how boards are made.
+- [Reference](docs/reference/index.md): designs as JSON and as text,
+  the command line, simulation, KiCad and the libraries.
 - [Design decisions](docs/assumptions.md): each choice made, and why.
 - [Research](docs/research.md): what was studied, and what Kairo took from
   it, credited.

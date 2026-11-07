@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### CI passes without a library index, and the docs say there is no release yet (2026-11-06)
+
+- `evals/model_run.py` scores an attempt that wrote nothing without
+  opening the KiCad library index, which a CI runner does not have; the
+  timed-out attempt's test now runs with no index, as CI does.
+- README and Getting started say that no release is published yet and
+  point to installing from source; the README lists the reference pages.
+
 ### Licensed under the AGPL (2026-11-06)
 
 - At the owner's decision, Kairo is licensed under the GNU Affero

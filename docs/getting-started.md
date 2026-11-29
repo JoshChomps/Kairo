@@ -5,7 +5,10 @@
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), which
   installs the right Python (3.12 or newer) and every package Kairo uses.
 - [KiCad](https://www.kicad.org/download/) 10, for the schematic checks
-  and boards (9 reads projects too).
+  and boards (9 reads projects too). Open it once after installing and
+  keep the default global library tables when it asks: until then its
+  tables are empty, KiCad's rule check cannot find any part's library,
+  and Kairo writes nothing (it says so, and how to fix it).
 - For simulation, [ngspice](https://ngspice.sourceforge.io/) (47 or newer)
   and, for a second opinion, [Xyce](https://xyce.sandia.gov/) (7.10).
 
@@ -23,7 +26,10 @@ Kairo looks for `kicad-cli` in this order and uses the first it finds:
 3. on Windows, the install folder KiCad's installer recorded in the
    registry, newest version first.
 
-A standard Windows install needs no setting. If KiCad cannot be found,
+A standard Windows install needs no setting, nor does a Linux one from
+the distribution's packages or KiCad's PPA (`kicad-cli` is on `PATH`). A
+Flatpak KiCad keeps `kicad-cli` inside its sandbox: give its path with
+`--kicad-cli` or `KAIRO_KICAD_CLI`. If KiCad cannot be found,
 every check that needs it reports `unavailable` and says where Kairo
 looked; it never reports a pass.
 
@@ -79,8 +85,10 @@ its compiled loops. From a clone of the repository:
 ```bash
 uv sync
 uv run kairo --help
-claude mcp add kairo -- uv run --directory /path/to/Kairo kairo --allowed-root /path/to/kicad/projects
+claude mcp add kairo -s user -- uv run --directory /path/to/Kairo kairo --allowed-root /path/to/kicad/projects --tier write
 ```
+
+Leave out `--tier write` for the read tier, which only looks.
 
 To build the extension from a checkout: `uv run python
 packaging/mcpb/build.py --wheels <folder of wheels>` makes a portable

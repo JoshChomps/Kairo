@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Linux checked, and a KiCad never opened is named (2026-11-29)
+
+- **Checked on a clean Linux.** A fresh Ubuntu 24.04 (WSL) with KiCad
+  10.0.8 from KiCad's PPA and Ubuntu's ngspice 42, installed from the
+  public repository by `uv sync`: 1496 passed, 14 skipped (Xyce absent,
+  the Windows registry, the full corpus, no recorded runs); the server
+  started over stdio with its 9 tools and found `kicad-cli` on `PATH`.
+- **A KiCad never opened (`kairo.kicad.cli`, `kairo.build`).** Its global
+  library tables are empty, so KiCad's rule check reports every part's
+  library missing and nothing passes; on that Linux, three tests failed
+  until the default tables were in place. The ERC result now carries one
+  note naming the libraries the tables lack and how to fix it (open KiCad
+  once, or copy KiCad's template tables), and a build adds
+  `E_KICAD_LIBRARY_TABLE` with that fix ahead of the per-part findings,
+  which still stand.
+- **Docs.** Getting started says to open KiCad once, how a Flatpak KiCad
+  is found, and gives `--tier write` in the from-source example.
+
 ### Batch parts lookup, multi-capacitor stability and pin roles (2026-11-24)
 
 - **Batch parts lookup (`kairo.server`, `kairo.refusal`).**

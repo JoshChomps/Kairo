@@ -183,6 +183,44 @@ LIBRARY_FINDINGS = frozenset(
     {"footprint_link_issues", "lib_symbol_issues", "lib_symbol_mismatch"}
 )
 
+#: How kicad-cli 10 words a library its library tables do not list
+#: (measured: a fresh Linux install never opened has no global tables).
+_NOT_IN_TABLE = re.compile(
+    r"current configuration does not include the (?:symbol|footprint) "
+    r"library '([^']+)'"
+)
+
+
+def missing_library_tables(violations: Sequence[ErcViolation]) -> str | None:
+    """Say how to fix libraries KiCad's tables do not list, if any are.
+
+    A KiCad that has never been opened has empty global library tables, so
+    every part's library is reported missing and nothing can pass. That is
+    a setup step, not a design fault, and one line saying so reads better
+    than a finding per part. The findings themselves still stand.
+    """
+    names = sorted(
+        {
+            match.group(1)
+            for violation in violations
+            if not violation.excluded
+            for match in [_NOT_IN_TABLE.search(violation.description)]
+            if match
+        }
+    )
+    if not names:
+        return None
+    shown = ", ".join(names[:6])
+    if len(names) > 6:
+        shown += f" and {len(names) - 6} more"
+    return (
+        f"KiCad's library tables on this machine do not list {shown}. If "
+        "KiCad has never been opened here, its global tables are empty: open "
+        "KiCad once and keep the default global library tables (or copy "
+        "sym-lib-table and fp-lib-table from KiCad's template folder into "
+        "its settings folder, ~/.config/kicad/10.0 on Linux), then check again"
+    )
+
 
 class ErcStatus(enum.StrEnum):
     """How an ERC run came out. Only ``CLEAN`` is a pass."""
@@ -373,6 +411,9 @@ def classify_erc_report(text: str, *, exit_code: int | None = None) -> ErcResult
     if result.excluded_count:
         counts += f", {result.excluded_count} excluded"
     if active:
+        tables = missing_library_tables(violations)
+        if tables:
+            notes.append(tables)
         return dataclasses.replace(
             result, status=ErcStatus.FINDINGS, reason=counts, notes=tuple(notes)
         )

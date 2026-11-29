@@ -128,6 +128,30 @@ def test_saved_report_classifies_without_an_exit_code() -> None:
     assert classify_erc_report(fixture_text("pic_programmer")).status is ErcStatus.CLEAN
 
 
+def test_libraries_missing_from_the_tables_get_one_note_saying_how_to_fix() -> None:
+    # A KiCad never opened has empty global tables; kicad-cli 10.0.8 on a
+    # fresh Linux install words every part's library like this.
+    data = fixture_data("interf_u")
+    violation = data["sheets"][0]["violations"][0]
+    violation["type"] = "lib_symbol_issues"
+    violation["description"] = (
+        "The current configuration does not include the symbol library 'Device'"
+    )
+    twin = json.loads(json.dumps(violation))
+    twin["description"] = twin["description"].replace("Device", "power")
+    data["sheets"][0]["violations"].append(twin)
+    result = classify_erc_report(json.dumps(data), exit_code=5)
+    assert result.status is ErcStatus.FINDINGS  # still a finding, never waived
+    (note,) = [n for n in result.notes if "library tables" in n]
+    assert "Device, power" in note
+    assert "open KiCad once" in note
+
+
+def test_a_footprint_not_in_its_library_is_not_a_table_problem() -> None:
+    result = classify_erc_report(fixture_text("interf_u"), exit_code=5)
+    assert not any("library tables" in n for n in result.notes)
+
+
 def test_excluded_violations_do_not_make_findings() -> None:
     data = fixture_data("interf_u")
     data["sheets"][0]["violations"][0]["excluded"] = True

@@ -31,7 +31,8 @@ electronics without making numbers up:
 ## Install
 
 You need [uv](https://docs.astral.sh/uv/) and
-[KiCad](https://www.kicad.org/download/) 10. No release is published
+[KiCad](https://www.kicad.org/download/) 10, opened once after installing
+so it sets up its library tables. No release is published
 yet, so install from a clone of this repository, which also needs
 [Rust](https://rustup.rs/). Releases will carry a desktop extension
 (`kairo.mcpb`) and a wheel for Windows, macOS and Linux. See

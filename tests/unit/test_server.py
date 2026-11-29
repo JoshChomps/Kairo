@@ -384,14 +384,17 @@ def test_erc_violations_are_paged_but_counts_are_whole() -> None:
 def test_lengths_in_descriptions_are_flagged_for_kicad_before_10_0_7() -> None:
     text = REAL_ERC.read_bytes().decode("utf-8")
     assert '"kicad_version": "10.0.6"' in text
-    (note,) = erc_report(classify_erc_report(text))["notes"]
+    # This report was recorded with KiCad's global library tables empty, so
+    # it also carries the note saying how to fill them.
+    tables, note = erc_report(classify_erc_report(text))["notes"]
+    assert "library tables" in tables and "Device" in tables
     assert "one hundredth" in note and "25582" in note
     fixed = classify_erc_report(text.replace('"10.0.6"', '"10.0.7"'))
-    assert erc_report(fixed)["notes"] == []
+    assert erc_report(fixed)["notes"] == [tables]
     newer = classify_erc_report(text.replace('"10.0.6"', '"11.0.0"'))
-    assert erc_report(newer)["notes"] == []
+    assert erc_report(newer)["notes"] == [tables]
     unknown = classify_erc_report(text.replace('"10.0.6"', '"nightly"'))
-    assert "not known" in erc_report(unknown)["notes"][0]
+    assert "not known" in erc_report(unknown)["notes"][-1]
 
 
 # Drawing

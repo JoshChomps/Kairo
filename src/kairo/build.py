@@ -41,6 +41,7 @@ from kairo.kicad.cli import (
     ErcStatus,
     KicadCli,
     NetlistStatus,
+    missing_library_tables,
 )
 from kairo.kicad.formats import SCHEMATIC, check_format
 from kairo.kicad.netlist import NetlistFormatError, parse_netlist
@@ -455,6 +456,19 @@ def _erc_findings(erc: ErcResult) -> list[Finding]:
             )
         ]
     findings: list[Finding] = []
+    tables = missing_library_tables(erc.violations)
+    if tables:
+        findings.append(
+            Finding(
+                "L4",
+                "E_KICAD_LIBRARY_TABLE",
+                "error",
+                "KiCad's rule check could not find the parts' libraries in "
+                "its library tables; this is KiCad's setup, not the design",
+                Where(),
+                tables,
+            )
+        )
     for violation in erc.violations:
         if violation.excluded or violation.severity == "ignored":
             continue

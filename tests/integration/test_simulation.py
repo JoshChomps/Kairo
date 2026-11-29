@@ -1557,3 +1557,41 @@ def test_a_simulated_limit_can_rest_on_kairos_default_margins_and_says_so(
     assert strict.on_defaults == () and strict.as_dict()["limits_basis"] == (
         "stated values"
     )
+
+
+def test_an_ac_cutoff_limit_runs_worst_case_without_scaling_ac_source(
+    index: LibraryIndex, simulators: list[Simulator]
+) -> None:
+    from kairo.spice.sweep import worst_case
+
+    # R = 1k 1%, C = 100nF 5% -> cutoff = 1/(2*pi*R*C) is lowest at
+    # 1/(2*pi*1010*105e-9) = 1500.8 Hz and highest at 1/(2*pi*990*95e-9) = 1692.4 Hz.
+    grounded = passive(
+        index,
+        {
+            "R1": {"lib_id": "Device:R", "value": "1k", "params": {"tolerance": "1%"}},
+            "C1": {
+                "lib_id": "Device:C",
+                "value": "100nF",
+                "params": {"tolerance": "5%", "dielectric": "C0G"},
+            },
+        },
+        {
+            "IN": {"role": "signal"},
+            "OUT": {"role": "signal"},
+            "GND": {"role": "ground"},
+        },
+        {"IN": ["R1.1"], "OUT": ["R1.2", "C1.1"], "GND": ["C1.2"]},
+    )
+    req = SimRequest.model_validate(
+        {
+            "analysis": {"kind": "ac", "f_start": "100Hz", "f_stop": "100kHz"},
+            "stimuli": [{"net": "IN", "kind": "ac"}],
+            "limits": [
+                {"metric": "cutoff", "net": "OUT", "min": "1400Hz", "max": "1800Hz"}
+            ],
+        }
+    )
+    res = worst_case(grounded, req, simulators)
+    assert res.status == "checked"
+    assert res.limits[0].verdict == "pass"

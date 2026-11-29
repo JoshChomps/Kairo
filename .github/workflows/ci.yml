@@ -27,6 +27,12 @@ jobs:
         working-directory: rust/kairo_fast
       - run: cargo clippy --release -- -D warnings
         working-directory: rust/kairo_fast
+      - run: cargo fmt --check
+        working-directory: rust/kairo_shim
+      - run: cargo clippy --release -- -D warnings
+        working-directory: rust/kairo_shim
+      - run: cargo test
+        working-directory: rust/kairo_shim
       # KiCad and the simulators are not installed on the runners yet, so
       # the tests that need them are left out here.
       - run: uv run pytest -m "not kicad and not spice"

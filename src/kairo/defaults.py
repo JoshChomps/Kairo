@@ -57,6 +57,14 @@ _PASSIVE_KINDS: dict[str, MarginKind] = {
     "C": "capacitor",
     "L": "inductor",
 }
+#: The share of a part's voltage rating, in percent, above which a result
+#: says the part runs close to it. Kairo's own choice, not a limit: the
+#: rating is the limit, and a part at or under it passes. Makers differ
+#: by kind (KEMET asks 80% to 90% of rating for polymer tantalum and 50%
+#: for manganese-dioxide tantalum; ceramics need none for life, though
+#: they lose capacitance under bias, which the capacitance checks reckon),
+#: so one figure can only prompt a look at the part's own datasheet.
+VOLTAGE_STRESS_SHARE = 80.0
 #: What a default's source reads, so a reader and a test can tell one.
 DEFAULT_SOURCE = "Kairo's default margin"
 

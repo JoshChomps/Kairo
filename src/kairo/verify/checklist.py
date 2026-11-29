@@ -155,10 +155,12 @@ def _flow(grounded: Grounded, sheets: Sequence[WrittenSchematic]) -> dict[str, A
             / len(design.blocks[b])
             for b in order
         ]
+        tops = [min(bodies[r].top for r in design.blocks[b]) for b in order]
+        bottoms = [max(bodies[r].bottom for r in design.blocks[b]) for b in order]
         back += [
             f"{order[i + 1]} is left of {order[i]}"
             for i in range(len(order) - 1)
-            if centres[i + 1] <= centres[i]
+            if centres[i + 1] <= centres[i] and tops[i + 1] < bottoms[i]
         ]
         runs.append(" then ".join(order))
     if not runs:

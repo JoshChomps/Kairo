@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from minilib import ldo, make_index
 from kairo.ir import Design
 from kairo.library import LibraryIndex
 from kairo.library.grounding import GroundingError, ground
-from kairo.library.resolve import PinError, resolve_pin
+from kairo.library.resolve import PinError, read_as, resolve_pin
 
 
 @pytest.fixture
@@ -39,22 +40,71 @@ def test_a_name_resolves_exactly_then_by_case_then_by_alias(
     ]
 
 
-def test_a_number_is_a_pin_only_where_the_names_are_not(index: LibraryIndex) -> None:
+def test_a_number_is_a_pin_only_where_the_name_says_nothing_more(
+    index: LibraryIndex,
+) -> None:
     resistor, regulator = index.symbol("Device:R"), index.symbol("Reg:REG-3.3")
-    assert resistor is not None and regulator is not None
+    connector = index.symbol("Device:Conn")
+    assert resistor is not None and regulator is not None and connector is not None
     assert [p.number for p in resolve_pin(resistor, "R1", "2")] == ["2"]
-    # A regulator's pins have names, so a number is not accepted for one:
+    # A connector's Pin_1 is its number in other words.
+    assert [p.name for p in resolve_pin(connector, "J1", "1")] == ["Pin_1"]
+    # A regulator's pins have functions, so a number is not accepted for one:
     # a model that recalls "pin 3 is the input" must name the pin instead.
-    with pytest.raises(PinError, match="E_PIN_UNKNOWN"):
+    with pytest.raises(PinError, match="E_PIN_UNKNOWN") as caught:
         resolve_pin(regulator, "U1", "3")
-    # A symbol can mix the two: its unnamed pins are reached by number, its
-    # named ones only by name.
+    # The refusal names the pin the number is, so the model need not guess.
+    assert "pin 3 is VI, so write U1.VI." in str(caught.value)
     gate = index.symbol("Device:GATE")
     assert gate is not None
     assert [p.number for p in resolve_pin(gate, "U3", "2")] == ["2"]
     assert [p.number for p in resolve_pin(gate, "U3", "VCC")] == ["5"]
     with pytest.raises(PinError, match="E_PIN_UNKNOWN"):
         resolve_pin(gate, "U3", "5")
+
+
+def test_an_led_written_by_numbers_is_refused_not_drawn_backwards(
+    index: LibraryIndex,
+) -> None:
+    # A model in the 2026-11-08 run put D1.1 on the anode net and D1.2 on
+    # ground; KiCad's LED is pin 1 the cathode, so read by number it would
+    # have been drawn reversed.
+    led = index.symbol("Device:LED")
+    assert led is not None
+    for number in ("1", "2"):
+        with pytest.raises(PinError, match="E_PIN_UNKNOWN"):
+            resolve_pin(led, "D1", number)
+
+
+def test_a_name_resolves_without_its_overbar_or_as_one_of_its_names(
+    index: LibraryIndex,
+) -> None:
+    gate = index.symbol("Device:GATE")
+    assert gate is not None
+    pins = [
+        dataclasses.replace(p, name="~{RESET}/PB5") if p.number == "2" else p
+        for p in gate.pins
+    ]
+    mcu = dataclasses.replace(gate, pins=tuple(pins))
+    # How models wrote an ATtiny's reset pin in the 2026-11-08 run.
+    for written in ("RESET", "reset", "PB5", "{RESET}/PB5", "~{RESET}/PB5"):
+        assert [p.number for p in resolve_pin(mcu, "U1", written)] == ["2"]
+    with pytest.raises(PinError, match="E_PIN_UNKNOWN"):
+        resolve_pin(mcu, "U1", "PB4")
+
+
+def test_a_pin_not_named_as_it_is_is_reported_as_what_it_was_read_as(
+    index: LibraryIndex,
+) -> None:
+    regulator = index.symbol("Reg:REG-3.3")
+    resistor = index.symbol("Device:R")
+    assert regulator is not None and resistor is not None
+    vi = next(p for p in regulator.pins if p.name == "VI")
+    assert read_as(vi, "VI") is None
+    assert read_as(vi, "vi") is None
+    assert read_as(vi, "{VI}") == "VI (pin 3)"
+    one = next(p for p in resistor.pins if p.number == "1")
+    assert read_as(one, "1") is None
 
 
 def test_a_name_on_several_pins_needs_a_star(index: LibraryIndex) -> None:
@@ -122,6 +172,34 @@ def test_every_seeded_wrong_name_is_refused_with_what_exists(
     (finding,) = caught.value.findings
     assert (finding.layer, finding.code, finding.severity) == ("L1", code, "error")
     assert says in finding.message
+
+
+def test_a_footprint_name_given_as_a_symbol_is_pointed_to_device(
+    index: LibraryIndex,
+) -> None:
+    # A model wrote footprint-like names such as Capacitor_SMD:C_10uF.
+    with pytest.raises(GroundingError) as caught:
+        ground(
+            changed(lambda d: d["components"]["C1"].update(lib_id="Pkg:C_10uF")),
+            index,
+        )
+    (finding,) = caught.value.findings
+    assert "Pkg is a footprint library" in finding.message
+    assert "Device:C" in finding.message
+
+
+def test_an_unknown_footprint_is_pointed_to_the_symbols_own(
+    index: LibraryIndex,
+) -> None:
+    # A model wrote Package_QFN:QFN-16-EP-4x4mm for a chip whose symbol
+    # names its package.
+    with pytest.raises(GroundingError) as caught:
+        ground(
+            changed(lambda d: d["components"]["U1"].update(footprint="Pkg:SOT223")),
+            index,
+        )
+    (finding,) = caught.value.findings
+    assert "Reg:REG-3.3 names its own, Pkg:SOT-223" in finding.message
 
 
 def test_every_problem_is_reported_not_only_the_first(index: LibraryIndex) -> None:

@@ -14,7 +14,7 @@ import pytest
 from minilib import ldo, make_index
 from pydantic import ValidationError
 
-import kairo.design_tools
+import kairo.build
 from kairo.build import BuildResult
 from kairo.design_log import DESCRIBED, DESIGN_LOG, REVIEW_FILE, describe
 from kairo.design_tools import DesignTools
@@ -74,7 +74,7 @@ def built(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
             report.changes,
         )
 
-    monkeypatch.setattr(kairo.design_tools, "build_project", build)
+    monkeypatch.setattr(kairo.build, "build_project", build)
     return written
 
 

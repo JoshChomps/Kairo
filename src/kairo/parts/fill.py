@@ -287,6 +287,22 @@ def fill_from_store(
             taken.setdefault(f"{fact.source.cite()}, {fact.review}", []).append(
                 name + side
             )
+        if known.pin_roles:
+            existing_roles = part.get("pin_roles")
+            if existing_roles is None:
+                existing_roles = {}
+            if isinstance(existing_roles, dict):
+                added_roles: list[str] = []
+                for pin_key, role in known.pin_roles.items():
+                    if pin_key not in existing_roles:
+                        existing_roles[pin_key] = role
+                        added_roles.append(f"{pin_key}={role}")
+                if existing_roles:
+                    part["pin_roles"] = existing_roles
+                if added_roles:
+                    taken.setdefault(f"saved pin_roles for {known.mpn}", []).extend(
+                        added_roles
+                    )
         if not taken:
             continue
         stated = part.get("source") or params.get("source") or "user-stated"

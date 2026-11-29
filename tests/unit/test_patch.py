@@ -147,27 +147,33 @@ def test_the_plans_example_validates_as_written_and_grounding_corrects_it(
     tmp_path: Path,
 ) -> None:
     # The plan wrote the connector's pins as J1.1 and J1.2 and called its pin
-    # names illustrative. That is a valid design; it is grounding that says
-    # the library calls them Pin_1 and Pin_2.
+    # names illustrative. That is a valid design, and grounding reads them
+    # as Pin_1 and Pin_2, which are those numbers in other words. The
+    # regulator's named pins are still refused by number.
     data = ldo()
     data["connections"]["VIN_5V"][0] = "J1.1"
     data["connections"]["GND"][0] = "J1.2"
-    design = Design.model_validate(data)
+    index = make_index(tmp_path)
+    grounded = ground(Design.model_validate(data), index)
+    assert grounded.net_pins("VIN_5V")[0].pin.name == "Pin_1"
+    assert grounded.read_as == ()
+    data["connections"]["VIN_5V"][1] = "U1.3"
     with pytest.raises(GroundingError) as caught:
-        ground(design, make_index(tmp_path))
-    assert [f.code for f in caught.value.findings] == ["E_PIN_UNKNOWN"] * 2
-    assert "Pin_1 (1)" in caught.value.findings[0].message
+        ground(Design.model_validate(data), index)
+    assert [f.code for f in caught.value.findings] == ["E_PIN_UNKNOWN"]
 
 
 def test_the_schema_lists_everything_a_model_may_write() -> None:
     schema = design_schema()
     assert json.loads(json.dumps(schema)) == schema
     assert schema["parameters"]["theta_ja"] == "degC/W"
-    assert schema["parameters"]["dielectric"] == "text"
+    assert schema["parameters"]["dielectric"].startswith("text: X7R")
+    assert schema["parameters"]["mpn"] == "text"
     requirement_types = {
         name
-        for name, definition in schema["design"]["$defs"].items()
-        if "type" in definition.get("properties", {})
+        for name, definition in schema["design"].items()
+        if "type"
+        in (definition.get("fields", {}) if isinstance(definition, dict) else {})
     }
     assert requirement_types == {
         "MinCapacitance",
@@ -182,7 +188,7 @@ def test_the_schema_lists_everything_a_model_may_write() -> None:
         "ProgrammedCurrent",
         "Setting",
     }
-    operations = json.dumps(schema["patch_operations"])
+    operations = json.dumps(design_schema("patch")["patch_operations"])
     for name in (
         "add_net",
         "add_component",
@@ -191,8 +197,42 @@ def test_the_schema_lists_everything_a_model_may_write() -> None:
         "set_param",
         "remove",
     ):
-        assert f'"{name}"' in operations
+        assert f'\\"{name}\\"' in operations
     assert any("unit" in rule for rule in schema["rules"])
+
+
+def test_the_schema_writes_each_field_with_its_type_and_meaning() -> None:
+    design = design_schema()["design"]
+    assert next(iter(design)) == "Design"
+    load = design["Load"]["fields"]
+    # The meaning comes from the docstring's Attributes, beside the type,
+    # and an optional field is marked with its default.
+    assert load["net"] == "text. The net it draws from."
+    assert load["current"] == "quantity (A). How much."
+    assert load["note?"].startswith('text = "". ')
+    assert design["Load"]["about"].startswith("Current drawn")
+    assert design["MaxRipple"]["fields"]["type"] == '"max_ripple"'
+    assert design["Component"]["fields"]["params?"] == (
+        "{name: Quantity | text}. Electrical facts calculations need, each a "
+        "quantity with its unit or, for a few, text. See `PARAMETERS`."
+    )
+
+
+def test_the_schema_says_a_quantity_is_text() -> None:
+    from kairo.ir import Design
+    from kairo.ir.schema import EXAMPLE
+
+    # A quantity was described as an object of value and unit, which a
+    # design is refused for: only text with its unit is read.
+    design = design_schema()["design"]
+    assert design["Quantity"].startswith("text with its unit")
+    assert "value" not in json.dumps(design["Net"])
+    wrong = json.loads(json.dumps(EXAMPLE))
+    wrong["nets"]["VIN"]["voltage"] = {"value": 5, "unit": "V"}
+    with pytest.raises(ValueError, match="as text with its unit"):
+        Design.model_validate(wrong)
+    shape = Design.model_json_schema()["$defs"]["Net"]["properties"]["voltage"]
+    assert {"type": "string", "unit": "V"} in shape["anyOf"]
 
 
 def test_the_schema_shows_a_whole_design_that_is_valid() -> None:

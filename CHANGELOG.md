@@ -2,6 +2,351 @@
 
 ## Unreleased
 
+### Batch parts lookup, multi-capacitor stability and pin roles (2026-11-24)
+
+- **Batch parts lookup (`kairo.server`, `kairo.refusal`).**
+  `parts(action="find")` now accepts `queries` (1 to 25 lookups per call,
+  rejecting invalid specs with `E_PART_QUERY_INVALID`) alongside the existing
+  single-part lookup so a BOM or multi-rail design can be sourced in one tool
+  call.
+- **Parallel-RC multi-capacitor stability (`kairo.verify.requirements`).**
+  `regulator_stability` now evaluates multi-capacitor output banks across
+  frequency using the exact parallel-RC equivalent ESR `R_parallel(f)` (adding
+  `_multi_cap_stability` and `_crossing_frequency`), reporting `pass`, `fail`
+  (outside the regulator band at all frequencies), or `unverified` with the
+  exact crossover frequency when compliance depends on band limits.
+- **Generic `pin_roles`, rail polarity and HV spacing notice
+  (`kairo.ir`, `kairo.parts`, `kairo.verify.structure`, `kairo.verify.review`,
+  `kairo.kicad.drawn`).** Added `pin_roles` (`enable_high`, `enable_low`,
+  `bootstrap`, `polarized_pos`, `polarized_neg`) to `Component`, `Part`,
+  `parts(action="save")`, and `check_schematic` facts; generalized
+  `_reversed_capacitors` to check rail-to-rail polarity across any two
+  known-voltage nets; added `_check_pin_roles` (`E_PIN_ROLE_VIOLATION`); and
+  added `S_HV_NO_SPACING_STANDARD` when any net peaks at or above `60 V` on a
+  board without a declared `spacing` standard.
+- **Internal spaces in imported `lib_id` and `footprint` names
+  (`kairo.ir.models`, `kairo.kicad.drawn`).** Allowed internal spaces in
+  `Component.lib_id`, `Component.footprint`, and `_LIB_ID` so Altium-imported
+  KiCad schematics (such as `Altium Content Vault:...` or project-named
+  footprint libraries) work with `read_drawn` and `check_schematic`, while
+  still forbidding empty names, extra colons, control characters, and
+  leading/trailing whitespace.
+
+### Autorouter touching-copper merge and repository navigation (2026-11-24)
+
+- **Autorouter piece merging and acute-bend unfolding (`kairo.pcb.autoroute`).**
+  `_nets` now merges same-net copper shapes when their geometry touches
+  (`_shapes_touch`, `_merge_net_pieces`) as well as when their discrete grid
+  cell sets overlap, eliminating Stage-2 `track_dangling` stubs on off-grid
+  vertices. `_copper` now unfolds adjacent off-grid `_dogleg` acute hairpins
+  (`_unfold_acute`, `_drop_collinear`) before legalization and exact geometry
+  audit, dropping `kairo_ldo_filter_demo` and `microphone-board` acute bends to
+  0 and cutting `mikoto` acute bends from 10 to 5 with 0 new faults.
+- **Documentation and navigation (`docs/`, `README.md`).** Added
+  `docs/README.md` as a repository map and documentation index (excluded from
+  Sphinx toctree builds in `docs/conf.py`), linked it from `README.md`,
+  documented `--lazy-tools`, `--idle-timeout` and cross-platform parts-catalogue
+  paths in `docs/getting-started.md`, and added `rust/kairo_shim` checks to
+  `docs/development.md`.
+- **Verification.** `evals/reference.py run` and `rescore` 20 of 20 strict
+  pass; `evals/accuracy/run.py` all 7 `accurate` circuits `ok` on ngspice 47
+  and Xyce 7.10.0; `bms_u1_window` router benchmark 91 of 91 routed, 0 faults in
+  1.5 s; `pytest -m "not kicad and not spice"` 1,418 passed; `ruff`, `pyright`,
+  `sphinx-build -W`, `cargo fmt`/`clippy`/`test`, and `export_public` check all
+  clean.
+
+### Robustness, electrical verifier, SPICE, FFI and shim hardening (2026-11-22)
+
+Red-team testing across electrical verification, circuit simulation, PCB
+routing, IR/unit validation, Rust FFI bounds and the MCP shim closed the
+following defects:
+
+- **Electrical structure and requirements (`kairo.verify`).**
+  `structure._rail_shorts` catches 0-ohm resistors (`E_RAIL_SHORTED_TO_GROUND`),
+  forward-biased non-LED diodes across supply rails, and `power_out` regulator
+  pins shorted straight to ground (`E_OUTPUT_SHORTED_TO_GROUND`), while leaving
+  logic-gate outputs on ground rails to KiCad's L4 `ERC_pin_to_pin` check.
+  `_reversed_capacitors` detects reversed `Device:C_Polarized*` capacitors across
+  non-zero rails (`E_CAPACITOR_REVERSED`). `requirements._voltage_ratings` checks
+  negative-rail voltage magnitudes and rail-to-rail differentials, and
+  `_regulator_headroom_failure` / `_Stage.impossible` stop impossible switching
+  step-up or step-down converter requirements early across stage, inductor,
+  ripple, current-limit and boost-loading checks. LDO dropout headroom stays in
+  `calc`, `compare_options` and SPICE macro simulation rather than L5
+  `RailVoltage`.
+- **SPICE simulation (`kairo.spice`).** `_passive` models 0-ohm resistors as
+  `1e-6` ohm links so intentional zero-ohm links simulate cleanly without
+  masking rail shorts. `varied_values` skips AC-only and `"DC x AC y"` stimuli
+  during worst-case tolerance sweeps while `scaled()` preserves AC terms,
+  fixing AC `cutoff` limit verification. `Limit` rejects `min > max`.
+- **PCB rules and autorouter FFI (`kairo.pcb`, `rust/kairo_fast`).**
+  `route_board` and `routing_classes` / `apply_rules` synthesize a fallback
+  `Default` net class when `board.net_classes` is empty instead of raising
+  `IndexError` or skipping IPC-2221 clearances. `kairo_fast` (`Search::find`,
+  `Arrangement`, `Grazer`) validates grid dimensions, index bounds and array
+  lengths, returning `ValueError` instead of panicking, and clamps search
+  windows; `src/kairo/_fast.pyd` was rebuilt.
+- **Units, IR validation and server lifecycle (`kairo.units`, `kairo.ir`,
+  `kairo.library`, `kairo.server`).** `parse_quantity` accepts Greek small mu
+  (`U+03BC`) identically to `U+00B5` and rejects non-finite (`inf`, `nan`)
+  values. `Design` rejects Windows reserved device names in design and sheet
+  names, duplicate `no_connect` entries and out-of-range tolerances, ratings,
+  derating and efficiencies. `library(action="schema")` supports `part="simulate"`,
+  `Workspace.allowed` rejects embedded null bytes with `E_PATH_NOT_ALLOWED`, and
+  `Workspace.close()` plus `LibraryIndex` context-manager cleanup release
+  SQLite handles cleanly.
+- **Rust shim and bundle build (`rust/kairo_shim`, `packaging/mcpb/build.py`).**
+  On stdin EOF, `kairo-shim.exe` closes the child's stdin and waits up to the
+  shutdown timeout for in-flight responses before killing the backend, avoiding
+  dropped batch tail responses. `build_standalone` safely moves locked Windows
+  `kairo-shim.exe` executables into `target/` or warns cleanly when another
+  host process keeps the file mapped.
+- **Open policy boundaries kept unchanged.** Polarized capacitors outside
+  KiCad `Device:C_Polarized*`, device-specific `BOOT`/`EN` pin semantics,
+  power-vs-footprint thermal limits, three-or-more-pin LED nets in
+  `_reversed_diodes` and `StructureRules.ic_prefixes = ("U", "IC")` remain
+  documented scope boundaries rather than guessed heuristics.
+- **Verification.** `uv run --no-sync pytest -m "not kicad and not spice"`
+  1,413 passed (116 deselected); 8 KiCad/SPICE integration suites 59 passed;
+  `evals/reference.py run` 20 of 20 strict pass; `evals/model_gap.py replay`
+  exit 0 (`32` parsed, `14` refused, `9` applicable); `ruff check`,
+  `ruff format --check`, `pyright` (strict) and `sphinx-build -W` clean.
+
+### Consolidated 9-tool MCP surface, persistent sessions and Rust lazy-start shim (2026-11-20)
+
+- Consolidated 34 single-action MCP tools into 9 tier-safe domain tools
+  (`project`, `library`, `parts`, `server` at `read`; `calc`, `analyze`
+  at `propose`; `design`, `schematic`, `board` at `write`), plus
+  `--lazy-tools` (`kairo_start` progressive reveal via
+  `notifications/tools/list_changed`) in `kairo.server`,
+  `kairo.protocol`, `kairo.refusal`, `docs/getting-started.md`,
+  `evals/model_run.py` and `evals/model_gap.py` (A305). Wire sizes from
+  `shim-manifest.json`: `read` 2,963 tool chars + 507 instruction chars;
+  `propose` 4,822 + 1,373; `write` 7,275 + 1,478 (down from 19,175 +
+  1,495); `--lazy-tools` 388 + 153.
+- Persisted `Session._steps` inside `kairo/written.json` (`can_undo`) and
+  `DesignTools` sessions and clarifying answers under
+  `<cache_dir>/sessions/`, so backend restarts and idle exits preserve
+  `edit`, `verify`, `review` and `undo` state (A306).
+- Deferred heavy imports in `kairo.cli` and `kairo.design_tools`, cutting
+  median `--version` cold startup from 1,642 ms to 169.5 ms via
+  `.venv\Scripts\python.exe` (204.3 ms via `uv run --no-sync`).
+- Added zero-dependency `rust/kairo_shim` (`kairo-shim.exe`, 431,616
+  bytes, `NOTICE` unchanged) and updated `packaging/mcpb/build.py` to
+  bundle `kairo-shim.exe` and cached `shim-manifest.json` directly on
+  `.venv\Scripts\python.exe` with 600 s default idle shutdown (`A307`).
+  Full `initialize` + `tools/list` + `prompts/list` + exit round-trip
+  took 58.5 ms median with zero Python processes spawned; built
+  `dist/kairo.mcpb` (293,334 bytes) and `dist/kairo-lazy-test.mcpb`.
+- Verification: `rust/kairo_shim` `cargo test` 6 passed (`cargo fmt` and
+  `clippy` clean); `uv run --no-sync pytest -m "not kicad and not spice"`
+  1,387 passed (115 deselected); 6 core integration test files 17 passed;
+  `ruff check`, `ruff format --check` and `pyright` 0 errors.
+
+### A designer's order of work, and faults no requirement asks about (2026-11-10)
+
+From a review by a frontier client (Fable 5.2, by hand, not a score),
+which built `led_indicator` and `buck_tps54202` first time and then got
+four circuits that cannot work past a plan. Registered before building
+(registry items 9 to 12, results in entry 4).
+
+- An LED facing against its supply in a series string is refused,
+  `E_DIODE_REVERSED`, with the pins to swap (A301). Before, the plan
+  passed and asked for a simulation of the resistor's current.
+- A part's stated voltage rating is judged against the rail it sits
+  across, as an unasked result, `voltage_ratings`; parts it could not
+  judge are named (A302). Before, a 4 V capacitor on a 5.3 V rail passed.
+  A part within its rating but over 80% of it passes and is named as
+  running close, for a look at its datasheet.
+- `docs/engineering.md` says how a change to Kairo is chosen, built and
+  judged.
+- The order of work is a designer's: requirements, topology, values,
+  the wiring as a draft, then parts and figures, then the full plan;
+  footprints only for a board (A303). The instructions are 1,495
+  characters at the write tier.
+- A clean plan no longer reads `passed: false`; `calc` with name `list`
+  gives each calculation's inputs and reads an input's name in any
+  case; the schema says what `regulator` takes; a resistor's power
+  summary gives its worst case first (A304).
+- Seeded faults caught went from 0 of 4 to 2 of 4. Still passed: a
+  polarised capacitor the wrong way round (KiCad's symbol does not name
+  its pins) and a chip's BOOT and EN pins misused. The scripted run is
+  20 of 20 and every replay count is unchanged.
+
+### A pin's nets read as each net's pin, and quantities with an exponent (2026-11-09)
+
+- Why the diagnosis set's designs were refused was read before building
+  registry item 2 (entry 2): 10 of the 21 `E_DESIGN_INVALID` calls key
+  `connections` by a pin (`"D1.2": ["GND"]`), and none of the 21, nor
+  any of the 8 `calc` input refusals, is an exponent-form quantity.
+- Such an entry is now read the other way round, with a warning,
+  `W_CONNECTION_TURNED` (A300, item 8). On replay of the diagnosis set,
+  `E_DESIGN_INVALID` went from 21 to 13 and designs parsed from 24 to 32;
+  calls that can be applied stayed at 9, and every call that moved was
+  read (entry 3).
+- A quantity may be written with a power of ten, `1e-07 F`, the form
+  Kairo itself prints small values in (A299, item 2). Built as a defect;
+  it moves nothing on the diagnosis set.
+- The stdio test counts 17 tools now that `go` is a prompt. The full
+  suite on the build with items 5 and 6 gave 4 failed, 1,465 passed;
+  three of the four pass when run alone (the CLI's help, the index
+  across worker processes, a checkout's provenance), which the full
+  suite was sharing the machine with the tuning job for, and the fourth
+  was that count.
+
+### The order of work comes with the server, and a part's pins as a form (2026-11-09)
+
+- The server's instructions now carry Kairo's order of work, a step a
+  line, so a client follows it for any circuit request with nothing to
+  type or call first. The `go` tool is gone; the full steps are still
+  the `go` prompt in a client's menu, and the board's steps come with
+  `design_schema` part `board` (A297).
+- A part may give its own pins and nets, `"pins": {"VI": "VIN",
+  "GND": "GND"}`, read into `connections`; `get_symbol_pins` gives the
+  part's pins as that form with every net blank, and a blank left in is
+  refused rather than taken as open (A298). After Zener's per-part pins.
+- Both are registered in `evals/registry.md` (5 and 6) and are measured
+  by model runs, since a replay of recorded calls uses neither.
+
+### Pins by a plain name, or a connector's pins by number (2026-11-09)
+
+- A pin is found by its name without KiCad's overbar markup, or as one
+  of the names in `~{RESET}/PB5`, in any letter case, and the report
+  says which pin it was read as (`W_PIN_READ_AS`). A pin whose name is
+  only its number in other words, such as a connector's `Pin_1`, is
+  found by its number (A296).
+- A number for a pin with a function name is still refused. Accepting
+  any number was registered first; replaying the recorded calls found a
+  model's LED written `D1.1` on its anode net, which would have been
+  drawn backwards with only a warning (`evals/registry.md`, entry 1).
+- `evals/model_gap.py replay` reads the diagnosis set only, counts the
+  error codes it meets, and takes `--run`.
+
+### Measuring a model run before changing Kairo (2026-11-09)
+
+- Plan revision R9: Kairo is developed and a model measures it. The
+  20 public designs are split by a fixed seed into a diagnosis set (12)
+  and a check set (8, only counted), `evals/split.json`; a change is
+  registered in `evals/registry.md` with the figure it should move
+  before it is measured (A295).
+- `rescore` gives every attempt an outcome beside its verdict: how far
+  it got (a design written, a write refused, only arithmetic, nothing)
+  and how it ended (silent, the context full, the turn limit), with the
+  error codes it met, in `rescored.json`. The recorded summary is not
+  changed.
+- A refusal spec gets a second tier, *concluded*: nothing written, and
+  one of Kairo's own calculations, from given figures, shows the
+  expected requirement failing. The scorer counted only a refusal from
+  `apply_design`, which missed models that found the failure with
+  `calc` and said so. The record run rescored: 2 of 7 refusals
+  concluded, 0 certified; a third used a quiescent current nothing gave
+  and is not counted.
+- An earlier reading of that run said 11 of 20 attempts never wrote; it
+  had counted only each attempt's most-used tools. The outcome count is
+  8 of 20.
+
+### A global label beside another label (2026-11-08)
+
+- The writer drew a global label over the label of the pin one pitch
+  away: a global label is centred on its wire and reaches more than half
+  a pitch either side, where a local one stands to one side. A model's
+  buck in the 20-design run had VOUT on SW over FB, `E_TEXT_OVERLAP`,
+  which a model cannot fix as it gives no coordinates. Of two such
+  neighbours the second's stub is now longer by the first's label, so
+  its label starts past the first's end; the room is taken before parts
+  are placed.
+
+### Shorter replies for a model's context (2026-11-08)
+
+- `design_schema` writes each type as a line per field,
+  `name?: type. Meaning`, with the meaning taken from the docstring's
+  Attributes, rather than as JSON Schema. Part `design` went from 18,925
+  to 12,304 characters, `patch` from 7,859 to 4,809 and `board` from
+  7,016 to 4,925. A `notation` line says how to read it (A294).
+- The schema said a quantity was an object of `value` and `unit`, which
+  a design is refused for. Each quantity field now says it is text, in
+  its unit: `quantity (A)`.
+- `find_symbol` and `find_footprint` rows leave out keywords and tags,
+  web addresses, KiCad's body-size sources and generator note, and a
+  unit count of 1, and cut a description at 160 characters. On the
+  searches of the last model run this is 223,850 characters to 148,804.
+- `E_SCHEMA_PART` no longer offers part `all`, which is gone.
+- `design_schema`'s tool description gives the new sizes, about 12,000
+  characters for `design` and 5,000 for `patch` or `board`, not 19,000.
+
+### First model run on all 20 public designs (2026-11-08)
+
+- `qwen3.5:9b`, client brief, one stand-in reply, on 94c319f (catalogue
+  and part facts offered): **0 of 20 strict, 1 of 20 equivalent**
+  (`i2c_sensor`), `2026-11-08T082905Z-model-qwen3.5-9b-client-r1`. The
+  scripted run of the same designs is 20 of 20. 18 attempts ended with
+  the model stopping and 2 at 30 turns; 12 ended on an empty message
+  (see below); 12 sent at least one design to `apply_design` or
+  `plan_design`. None of the fixes below reached it; the next run
+  measures them, and this one stays the record.
+
+### A small model was losing its context (2026-11-08)
+
+- Of 15 attempts that ended with the model stopping, across the two runs
+  of 2026-11-08, 14 ended on an empty message, and their tool results
+  alone came to 53,000 to 94,000 characters against a 32,768-token
+  context. Ollama drops the oldest messages once a prompt fills it, the
+  brief and the request among them, so these models most likely lost
+  their instructions rather than chose to stop. The records kept no
+  per-turn figure to show it; `evals/model_run.py` now keeps each turn's
+  prompt tokens and counts the turns that reached 95% of the context.
+- The largest share was `design_schema`: 38% of all tool text in those
+  runs. The model asked for part `all` in all 12 designs that called it,
+  32,947 characters, which a 25,000-character cap cut before the
+  parameter names and rules. Part `all` is gone (`design`, the default,
+  is what a new design needs), and part `design` now puts the example,
+  parameter names and rules before the schema (A293).
+
+### Answers read from a run in progress (2026-11-08)
+
+Read from the first designs of `2026-11-08T082905Z-model-qwen3.5-9b-client-r1`,
+which runs on 94c319f; none of these reach that run (A292).
+
+- `go` tells the model to plan a design it expects to fail: the model
+  refused a saturating inductor on its own `calc` of the figures the
+  request quoted and never let Kairo check the design.
+- A pin number of a named pin is still refused, and the refusal now
+  says which name it is (`pin 1 is VOUT, so write U1.VOUT*`).
+- A footprint library given as a symbol's library
+  (`Capacitor_SMD:C_10uF`) is named as one, with `Device:R`, `Device:C`
+  and `Device:L` as the symbols for plain parts.
+- An unknown footprint on a part whose symbol names a real one says so
+  and to leave `footprint` out; the model had invented
+  `Package_QFN:QFN-16-EP-4x4mm-P0.5mm` for a TPS61090.
+- `read_datasheet` with a search that finds nothing says that only
+  limit-table rows are read, never equations or text; the model had
+  searched ten times for equations.
+
+### Model runs get the parts catalogue, and two answers stop sending a model away (2026-11-08)
+
+- A run of `qwen3.5:9b` on the public designs (client brief, one
+  reply) was stopped by the owner after 9 of 20:
+  `2026-11-08T023232Z-model-qwen3.5-9b-client-r1`. All 9 missed under
+  both verdicts; 7 ended with the model stopping and 2 at 30 turns, and
+  5 never sent a design to `apply_design`. It stays the record for
+  this setup.
+- Read from its calls: `find_part` failed in all 9 designs (21 calls)
+  because `evals/model_run.py` gave the server an empty cache folder, so
+  the catalogue built on this computer was never offered, nor the part
+  facts `evals/reference.py` reads. The harness now offers both (A290);
+  every earlier model run had the same gap, so runs from here are not
+  comparable with them, and each design's `figures.json` says whether a
+  catalogue was offered.
+- `find_part` without a catalogue told the model that a person could
+  build one, which a small model read as a reason to stop and ask. It
+  now says the design does not need it and to carry on with the values
+  the request states, telling the user about the catalogue in the
+  report (A291).
+- A requirement nested under its type's name, `{"type": {"max_ripple":
+  {...}}}` or `{"max_ripple": {...}}`, is answered with the flat object
+  to write; the model in that run sent the nesting five times against a
+  bare list of the valid types (A291).
+
 ### CI passes without a library index, and the docs say there is no release yet (2026-11-06)
 
 - `evals/model_run.py` scores an attempt that wrote nothing without
@@ -43,6 +388,20 @@
   are read and 24 can be applied. Of the refusals since the text form
   (runs from 2026-11-04), unknown parameter names were the most common
   cause that is not the circuit's wiring.
+### A study of public KiCad boards (2026-11-06)
+
+- `evals/corpus/` collects KiCad projects from public GitHub
+  repositories by their own licences (`collect.py`), reads every board
+  with Kairo's readers (`read_all.py`), adds up measured practices
+  repository by repository (`study.py`), and makes boards again from
+  their netlists to compare with the human's (`recreate.py`). The
+  boards themselves stay outside the repository (A287).
+- A board read back from JSON keeps its boxes as tuples; as lists they
+  could not be hashed, and every board given to the placer crashed.
+- First reading, development repositories only: 553 boards read; a
+  three-board check of `recreate.py` routed all three from the human's
+  placement, and from Kairo's own placement routed one completely,
+  the other two finding no room on the board's box.
 
 ### The scorer counts edits, and holds a build to the reference under its own margins (2026-11-06)
 

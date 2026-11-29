@@ -13,3 +13,5 @@ Attributes:
 from importlib.metadata import version
 
 __version__ = version("kairo-eda")
+#: Permission tiers offered by the server, least first.
+TIERS = ("read", "propose", "write")

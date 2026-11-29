@@ -235,7 +235,7 @@ def _unknown_key(ref: str, key: str, value: object) -> str:
         return f"{ref} has no {key!r}; write it as {meant}="
     return (
         f"{ref} has no {key!r}: a part takes {', '.join(_PART_KEYS)} "
-        "and the parameters design_schema lists"
+        "and the parameters library (action 'schema', part 'design') lists"
     )
 
 

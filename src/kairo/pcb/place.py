@@ -127,7 +127,12 @@ def facing(outline: Outline) -> str:
     }
     best = max(overhang.values())
     # A clear lead only: within a millimetre of another side is a tie.
-    if best - sorted(overhang.values())[-2] < 1.0 or overhang["north"] == best:
+    # Tall symmetric parts (e.g. vertical pin headers) align parallel to their edge.
+    if best - sorted(overhang.values())[-2] < 1.0:
+        if (cb - ct) > (cr - cl) * 1.5:
+            return "west"
+        return "north"
+    if overhang["north"] == best:
         return "north"
     return max(overhang, key=lambda side: overhang[side])
 

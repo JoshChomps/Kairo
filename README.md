@@ -43,8 +43,11 @@ Then ask for a circuit in your own words:
 
 ## Documentation
 
+- [Documentation index and module map](docs/README.md): all guides and
+  repository layout at a glance.
 - [Getting started](docs/getting-started.md): install, connect, the tools
   and their tiers.
+- [Engineering guide](docs/engineering.md): design principles and workflow.
 - [Board layout](docs/board-layout.md) and
   [router design](docs/router-design.md): how boards are made.
 - [Reference](docs/reference/index.md): designs as JSON and as text,

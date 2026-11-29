@@ -156,19 +156,67 @@ impl Search {
         drilled: FxHashSet<i64>,
         hole_ring: Vec<(i64, i64)>,
     ) -> PyResult<Option<Vec<i64>>> {
+        if nx <= 0 || ny <= 0 || layers <= 0 {
+            return Err(PyValueError::new_err("grid dimensions must be positive"));
+        }
+        let Some(plane) = nx.checked_mul(ny) else {
+            return Err(PyValueError::new_err("grid plane size overflows i64"));
+        };
+        let Some(total) = plane.checked_mul(layers) else {
+            return Err(PyValueError::new_err("grid total size overflows i64"));
+        };
+        let plane_usize = usize::try_from(plane)
+            .map_err(|_| PyValueError::new_err("grid plane size overflows usize"))?;
+        let total_usize = usize::try_from(total)
+            .map_err(|_| PyValueError::new_err("grid total size overflows usize"))?;
         let foe_maps = foes
             .iter()
             .map(|b| cells(b))
             .collect::<PyResult<Vec<_>>>()?;
+        let req_foes = (if layers > 1 { layers + 1 } else { layers }) as usize;
+        if foe_maps.len() < req_foes {
+            return Err(PyValueError::new_err("foes does not cover every layer"));
+        }
+        for foe in &foe_maps[..req_foes] {
+            if foe.len() < plane_usize {
+                return Err(PyValueError::new_err("a foe map is smaller than nx * ny"));
+            }
+        }
         let far_maps = far.iter().map(|b| cells(b)).collect::<PyResult<Vec<_>>>()?;
+        for far_map in &far_maps {
+            if far_map.len() < total_usize {
+                return Err(PyValueError::new_err("far buffer is smaller than grid"));
+            }
+        }
         let used = cells(&use_)?;
         let past = cells(&history)?;
+        if used.len() < total_usize || past.len() < total_usize {
+            return Err(PyValueError::new_err(
+                "use or history buffer is smaller than grid",
+            ));
+        }
+        if self.stamp.len() < total_usize
+            || self.cost.len() < total_usize
+            || self.parent.len() < total_usize
+            || self.head.len() < total_usize
+        {
+            return Err(PyValueError::new_err(
+                "Search buffers are smaller than grid",
+            ));
+        }
+        if turn.len() < 3 {
+            return Err(PyValueError::new_err("turn costs need at least 3 entries"));
+        }
         let graze = grazes.as_ref().map(|g| &g.steps);
         self.run += 1;
         let run = self.run;
-        let plane = nx * ny;
         let (x0, y0, x1, y1) = bbox;
-        let (wl, wt, wr, wb) = window;
+        let (wl, wt, wr, wb) = (
+            window.0.max(0),
+            window.1.max(0),
+            window.2.min(nx - 1),
+            window.3.min(ny - 1),
+        );
         let diag = 2.0_f64.sqrt() - 1.0;
         let guess = |i: i64, j: i64| -> f64 {
             let dx = (x0 - i).max(0).max(i - x1);
@@ -177,6 +225,9 @@ impl Search {
         };
         let mut heap = BinaryHeap::new();
         for &node in &sources {
+            if node < 0 || node >= total {
+                return Err(PyValueError::new_err("source node is outside the grid"));
+            }
             let u = node as usize;
             self.stamp[u] = run;
             self.cost[u] = 0.0;
@@ -653,6 +704,18 @@ struct Arrangement {
     live: Live,
 }
 
+impl Arrangement {
+    fn validate_all_spots(&self, at: &Spots<'_>) -> PyResult<()> {
+        for (i, part_forms) in self.layout.forms.iter().enumerate() {
+            let s = at.shape[i];
+            if s < 0 || (s as usize) >= part_forms.len() {
+                return Err(PyValueError::new_err("shape index out of range"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl Arrangement {
     #[new]
@@ -685,6 +748,21 @@ impl Arrangement {
             shape,
             placed,
         };
+        if nets_of.len() != parts {
+            return Err(PyValueError::new_err(
+                "one nets_of entry per part is needed",
+            ));
+        }
+        for net_list in &nets_of {
+            if net_list.iter().any(|&k| k >= nets) {
+                return Err(PyValueError::new_err("nets_of names an unknown net"));
+            }
+        }
+        for net_members in &members {
+            if net_members.iter().any(|&i| i >= parts) {
+                return Err(PyValueError::new_err("members names an unknown part"));
+            }
+        }
         {
             let at = buffers.spots()?;
             if [at.x.len(), at.y.len(), at.shape.len(), at.placed.len()] != [parts; 4] {
@@ -693,7 +771,7 @@ impl Arrangement {
                 ));
             }
         }
-        let forms = forms
+        let forms: Vec<Vec<Form>> = forms
             .into_iter()
             .map(|shapes| {
                 shapes
@@ -713,6 +791,9 @@ impl Arrangement {
                     .collect()
             })
             .collect();
+        if forms.iter().any(Vec::is_empty) {
+            return Err(PyValueError::new_err("each part needs at least one form"));
+        }
         Ok(Arrangement {
             layout: Layout {
                 forms,
@@ -741,7 +822,13 @@ impl Arrangement {
     /// Whether part i fits at a spot, clear of every placed part's room but
     /// those ignored (`_State._fits`).
     #[pyo3(signature = (i, x, y, s, ignore = Vec::new()))]
-    fn fits(&self, i: usize, x: i64, y: i64, s: usize, ignore: Vec<usize>) -> bool {
+    fn fits(&self, i: usize, x: i64, y: i64, s: usize, ignore: Vec<usize>) -> PyResult<bool> {
+        let Some(part_forms) = self.layout.forms.get(i) else {
+            return Err(PyValueError::new_err("part index out of range"));
+        };
+        if s >= part_forms.len() {
+            return Err(PyValueError::new_err("shape index out of range"));
+        }
         let (left, top, right, bottom) = self.layout.rect(i, x, y, s);
         for (j, rect) in self.live.rects.iter().enumerate() {
             let Some((a, b, c, d)) = *rect else { continue };
@@ -749,27 +836,42 @@ impl Arrangement {
                 continue;
             }
             if left <= c && a <= right && top <= d && b <= bottom {
-                return false;
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 
     /// Hold part i's room where it now stands.
     fn take(&mut self, i: usize) -> PyResult<()> {
+        let Some(part_forms) = self.layout.forms.get(i) else {
+            return Err(PyValueError::new_err("part index out of range"));
+        };
         let at = self.buffers.spots()?;
-        self.live.rects[i] = Some(self.layout.rect(i, at.x[i], at.y[i], at.shape[i] as usize));
+        let s = at.shape[i];
+        if s < 0 || (s as usize) >= part_forms.len() {
+            return Err(PyValueError::new_err("shape index out of range"));
+        }
+        self.live.rects[i] = Some(self.layout.rect(i, at.x[i], at.y[i], s as usize));
         Ok(())
     }
 
     /// Let go of part i's room.
-    fn free(&mut self, i: usize) {
+    fn free(&mut self, i: usize) -> PyResult<()> {
+        if i >= self.live.rects.len() {
+            return Err(PyValueError::new_err("part index out of range"));
+        }
         self.live.rects[i] = None;
+        Ok(())
     }
 
     /// Part i's own cost and its nets' (`_State._local`).
     fn local(&self, i: usize) -> PyResult<f64> {
+        if i >= self.layout.forms.len() {
+            return Err(PyValueError::new_err("part index out of range"));
+        }
         let at = self.buffers.spots()?;
+        self.validate_all_spots(&at)?;
         let mut total = 0.0;
         for &k in &self.layout.nets_of[i] {
             total += self.layout.net(&at, k);
@@ -780,7 +882,11 @@ impl Arrangement {
     /// Recompute the costs touching some parts; return the change
     /// (`_State.recount`).
     fn recount(&mut self, parts: Vec<usize>) -> PyResult<f64> {
+        if parts.iter().any(|&i| i >= self.layout.forms.len()) {
+            return Err(PyValueError::new_err("part index out of range"));
+        }
         let at = self.buffers.spots()?;
+        self.validate_all_spots(&at)?;
         let layout = &self.layout;
         let live = &mut self.live;
         let mut nets: Vec<usize> = parts

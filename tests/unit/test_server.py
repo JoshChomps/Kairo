@@ -27,6 +27,7 @@ from kairo.server import (
     erc_report,
     find_projects,
 )
+from kairo.server import _brief as brief  # pyright: ignore[reportPrivateUsage]
 
 TESTS = Path(__file__).resolve().parent.parent
 ERC = TESTS / "fixtures" / "kicad10" / "erc"
@@ -526,6 +527,33 @@ def test_find_symbol_returns_summaries_and_checks_the_limit(
         library_workspace.find_footprint("reg", limit=51)
 
 
+def test_a_search_row_keeps_a_description_without_its_addresses(
+    library_workspace: Workspace,
+) -> None:
+    # Search rows were 10% of what a small model read in a run, most of it
+    # web addresses, body-size sources and keywords repeating the text.
+    kicad = (
+        "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, "
+        "IPC-7351 nominal, (Body size source: IPC-SM-782 page 72, "
+        "https://www.pcb-3d.com/ipc-sm-782a.pdf), generated with "
+        "kicad-footprint-generator"
+    )
+    assert brief(kicad) == (
+        "Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, "
+        "IPC-7351 nominal"
+    )
+    assert brief("Toroid, pitch=15.24mm, Bourns, 2000, http://x.com/a.pdf?v=5") == (
+        "Toroid, pitch=15.24mm, Bourns, 2000"
+    )
+    long = "word " * 60
+    assert len(brief(long)) <= 163
+    assert brief(long).endswith("word...")
+    row = library_workspace.find_symbol("first variant")["symbols"][0]
+    assert "keywords" not in row
+    # A unit count is shown only where the symbol has more than one.
+    assert "unit_count" not in row or row["unit_count"] > 1
+
+
 # The server itself
 
 
@@ -534,8 +562,10 @@ def test_a_client_can_call_a_tool_and_read_an_error(
 ) -> None:
     async def talk() -> tuple[Any, Any]:
         async with Client(build_server(settings)) as client:
-            listed = await client.call_tool("list_projects", {})
-            refused = await client.call_tool("read_schematic", {"project": "/nowhere"})
+            listed = await client.call_tool("project", {"action": "list"})
+            refused = await client.call_tool(
+                "project", {"action": "read", "project": "/nowhere"}
+            )
             return listed, refused
 
     listed, refused = asyncio.run(talk())
@@ -546,7 +576,7 @@ def test_a_client_can_call_a_tool_and_read_an_error(
     assert refused.structured_content["ok"] is False
     assert refused.structured_content["code"] == "E_PATH_NOT_ALLOWED"
     assert "nowhere is not under an allowed root" in refused.structured_content["error"]
-    assert "list_projects" in refused.structured_content["fix"]
+    assert "project" in refused.structured_content["fix"]
     assert refused.structured_content["retryable"] is False
     assert json.loads(refused.content[0].text) == refused.structured_content
     # The text is the same data once, with no indentation to pay for.
@@ -572,14 +602,16 @@ def test_a_long_call_tells_the_client_it_is_still_working(
 
     async def talk() -> Any:
         async with Client(build_server(settings)) as client:
-            return await client.call_tool("list_projects", {}, progress_callback=note)
+            return await client.call_tool(
+                "project", {"action": "list"}, progress_callback=note
+            )
 
     result = asyncio.run(talk())
     assert not result.is_error
     assert len(heard) >= 2
     assert [done for done, _ in heard] == sorted({done for done, _ in heard})
     assert all(
-        message and message.startswith("list_projects: looking through the roots (")
+        message and message.startswith("project.list: looking through the roots (")
         for _, message in heard
     )
 
@@ -590,7 +622,12 @@ def test_a_tool_advertises_only_its_own_arguments(settings: Settings) -> None:
             return await client.list_tools()
 
     tools = {tool.name: tool for tool in asyncio.run(talk()).tools}
-    assert set(tools["list_projects"].input_schema["properties"]) == {"page"}
+    assert set(tools["server"].input_schema["properties"]) == {
+        "action",
+        "limit",
+        "tool",
+        "failed_only",
+    }
     assert all(
         "ctx" not in t.input_schema.get("properties", {}) for t in tools.values()
     )
@@ -661,13 +698,21 @@ def test_a_looping_client_is_told_to_stop(settings: Settings, root: Path) -> Non
 
     async def talk() -> list[Any]:
         async with Client(build_server(limited)) as client:
-            out = [await client.call_tool("list_projects", {}) for _ in range(5)]
+            out = [
+                await client.call_tool("project", {"action": "list"}) for _ in range(5)
+            ]
             # A call that fails the same way each time is a loop as well.
             out += [
-                await client.call_tool("read_schematic", {"project": "/nowhere"})
+                await client.call_tool(
+                    "project", {"action": "read", "project": "/nowhere"}
+                )
                 for _ in range(3)
             ]
-            out.append(await client.call_tool("find_symbol", {"query": "x"}))
+            out.append(
+                await client.call_tool(
+                    "library", {"action": "find_symbol", "query": "x"}
+                )
+            )
             return out
 
     results = asyncio.run(talk())
@@ -686,17 +731,19 @@ def test_every_call_and_refusal_is_in_the_log_the_model_reads(
 ) -> None:
     async def talk() -> Any:
         async with Client(build_server(settings)) as client:
-            await client.call_tool("list_projects", {})
-            await client.call_tool("read_schematic", {"project": "/nowhere"})
-            return await client.call_tool("recent_calls", {"failed_only": True})
+            await client.call_tool("project", {"action": "list"})
+            await client.call_tool("project", {"action": "read", "project": "/nowhere"})
+            return await client.call_tool(
+                "server", {"action": "recent_calls", "failed_only": True}
+            )
 
     answer = asyncio.run(talk()).structured_content
     (refused,) = answer["calls"]
-    assert refused["tool"] == "read_schematic" and refused["outcome"] == "refused"
+    assert refused["tool"] == "project.read" and refused["outcome"] == "refused"
     assert refused["code"] == "E_PATH_NOT_ALLOWED"
     assert "/nowhere" in refused["arguments"]
-    assert answer["by_tool"]["list_projects"]["calls"] == 1
-    assert answer["by_tool"]["read_schematic"]["failures"] == {"E_PATH_NOT_ALLOWED": 1}
+    assert answer["by_tool"]["project.list"]["calls"] == 1
+    assert answer["by_tool"]["project.read"]["failures"] == {"E_PATH_NOT_ALLOWED": 1}
     assert (settings.cache_dir / "calls.jsonl").is_file()
 
 
@@ -705,7 +752,7 @@ def test_server_info_says_which_build_serves_and_what_it_found(
 ) -> None:
     async def talk() -> Any:
         async with Client(build_server(settings)) as client:
-            return await client.call_tool("server_info", {})
+            return await client.call_tool("server", {"action": "info"})
 
     info = asyncio.run(talk()).structured_content
     assert info["package"].endswith("kairo")
@@ -713,6 +760,36 @@ def test_server_info_says_which_build_serves_and_what_it_found(
     assert info["extension"] == {"status": "not_an_extension"}
     assert info["tier"] == settings.tier
     assert set(info["programs"]) == {"kicad_cli", "ngspice", "xyce"}
+
+
+def test_lazy_tools_reveals_tier_tools_on_kairo_start(
+    settings: Settings,
+) -> None:
+    from kairo import protocol
+
+    lazy = dataclasses.replace(settings, lazy_tools=True)
+
+    async def talk() -> tuple[str, list[str], Any, list[str], Any]:
+        async with Client(build_server(lazy)) as client:
+            before = [t.name for t in (await client.list_tools()).tools]
+            started = await client.call_tool("kairo_start", {"reason": "check"})
+            after = [t.name for t in (await client.list_tools()).tools]
+            listed = await client.call_tool("project", {"action": "list"})
+            return (
+                client.instructions or "",
+                before,
+                started.structured_content,
+                after,
+                listed.structured_content,
+            )
+
+    instructions, before, started, after, listed = asyncio.run(talk())
+    assert instructions == protocol.lazy_instructions()
+    assert before == ["kairo_start"]
+    assert started["started"] is True
+    assert started["workflow"] == protocol.instructions(settings.tier)
+    assert set(after) == {"kairo_start", "project", "library", "parts", "server"}
+    assert listed["projects_total"] == 1
 
 
 def test_a_folder_named_kairo_is_searched_like_any_other(root: Path) -> None:
@@ -743,3 +820,101 @@ def test_getting_started_lists_every_tool_under_its_tier() -> None:
             for name in re.findall(r"`(\w+)`", row.split("|")[1] if "|" in row else ""):
                 listed[name] = tier
     assert listed == {name: doc.tier for name, doc in TOOL_DOCS.items()}
+
+
+def test_library_schema_simulate_describes_sim_request(settings: Settings) -> None:
+    async def talk() -> Any:
+        async with Client(build_server(settings)) as client:
+            return await client.call_tool(
+                "library", {"action": "schema", "part": "simulate"}
+            )
+
+    answer = asyncio.run(talk())
+    assert not answer.is_error
+    data = answer.structured_content
+    assert "SimRequest" in data["simulate"]
+    assert "cutoff" in data["metrics"]
+    assert data["example"]["stimuli"] == [{"net": "VIN", "kind": "ac"}]
+    assert len(json.dumps(data, separators=(",", ":"))) < 25_000
+
+
+def test_null_byte_path_refused_and_workspace_close_releases_index(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from kairo.library import LibraryIndex
+
+    ws = Workspace(settings)
+    with pytest.raises(ToolError, match="E_PATH_NOT_ALLOWED"):
+        ws.allowed("bad\x00path")
+    db = tmp_path / "idx.db"
+    ws_with_idx = Workspace(settings, index=LibraryIndex(db))
+    ws_with_idx.close()
+    # Unlinking the SQLite file succeeds once closed on Windows.
+    db.unlink()
+    with LibraryIndex(tmp_path / "ctx.db"):
+        pass
+
+
+def test_parts_batch_find_and_save_pin_roles(
+    settings: Settings, tmp_path: Path
+) -> None:
+    from test_catalogue import snapshot
+
+    from kairo.parts.catalogue import FILE_NAME, build
+
+    build(snapshot(tmp_path), settings.cache_dir / FILE_NAME)
+    propose = dataclasses.replace(settings, tier="propose")
+
+    async def talk() -> tuple[Any, Any, Any]:
+        async with Client(build_server(propose)) as client:
+            batch = await client.call_tool(
+                "parts",
+                {
+                    "action": "find",
+                    "queries": [
+                        {
+                            "ref": "R1",
+                            "kind": "resistor",
+                            "value": "10k",
+                            "package": "0603",
+                        },
+                        {
+                            "ref": "L1",
+                            "kind": "inductor",
+                            "value": "330nH",
+                            "filters": {"i_sat": "5A"},
+                        },
+                    ],
+                },
+            )
+            bad_empty = await client.call_tool(
+                "parts", {"action": "find", "queries": []}
+            )
+            saved = await client.call_tool(
+                "parts",
+                {
+                    "action": "save",
+                    "record": {
+                        "mpn": "TPS54202",
+                        "manufacturer": "TI",
+                        "document": "SLVSD26C",
+                        "revision": "C",
+                        "facts": {},
+                        "pin_roles": {"EN": "enable_high", "BOOT": "bootstrap"},
+                    },
+                },
+            )
+            return batch, bad_empty, saved
+
+    batch, bad_empty, saved = asyncio.run(talk())
+    assert not batch.is_error
+    assert batch.structured_content["count"] == 2
+    r1, l1 = batch.structured_content["results"]
+    assert r1["ref"] == "R1" and r1["parts"][0]["mpn"] == "0603WAF1002T5E"
+    assert l1["ref"] == "L1" and l1["parts"][0]["i_sat"] == "5.4 A"
+    assert bad_empty.is_error
+    assert not saved.is_error
+    assert saved.structured_content["pin_roles"] == {
+        "EN": "enable_high",
+        "BOOT": "bootstrap",
+    }

@@ -8,6 +8,7 @@ and the value is scaled to the base unit with decimal arithmetic so that
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -18,6 +19,7 @@ PREFIXES: dict[str, int] = {
     "n": -9,
     "u": -6,
     "µ": -6,
+    "μ": -6,
     "m": -3,
     "k": 3,
     "M": 6,
@@ -32,7 +34,9 @@ SCALED_UNITS = ("V", "A", "W", "J", "F", "H", "Hz", "s", "ohm", "")
 PLAIN_UNITS = ("degC/W", "degC", "%", "mm", "dB")
 UNITS = (*SCALED_UNITS, *PLAIN_UNITS)
 
-_NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)"
+# A number may carry a power of ten (``1e-07``), the form Python and
+# `Quantity` write small values in, so Kairo reads back what it writes.
+_NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
 _PATTERN = re.compile(
     rf"({_NUMBER})\s*(?:"
     rf"(?P<plain>{'|'.join(re.escape(u) for u in PLAIN_UNITS)})"
@@ -49,10 +53,10 @@ _PATTERN = re.compile(
 # read as milli or as a slip for mega.
 _RKM: dict[str, dict[str, int]] = {
     "ohm": {"R": 0, "K": 3, "k": 3, "M": 6, "G": 9},
-    "F": {"p": -12, "n": -9, "u": -6, "µ": -6, "m": -3},
-    "H": {"n": -9, "u": -6, "µ": -6, "m": -3},
+    "F": {"p": -12, "n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3},
+    "H": {"n": -9, "u": -6, "µ": -6, "μ": -6, "m": -3},
 }
-_RKM_PATTERN = re.compile(r"(\d*)([A-Za-zµ])(\d*)")
+_RKM_PATTERN = re.compile(r"(\d*)([A-Za-zµμ])(\d*)")
 
 
 def _letter_marked(text: str, unit: str) -> Quantity | None:
@@ -68,7 +72,10 @@ def _letter_marked(text: str, unit: str) -> Quantity | None:
         # 100n and 1M are ordinary prefixed numbers, read as such.
         return None
     value = Decimal(f"{whole or 0}.{part or 0}").scaleb(letters[letter])
-    return Quantity(float(value), unit)
+    scaled = float(value)
+    if not math.isfinite(scaled):
+        raise QuantityError(f"{text!r} is too large to represent as a finite number")
+    return Quantity(scaled, unit)
 
 
 class QuantityError(ValueError):
@@ -97,6 +104,8 @@ def parse_quantity(
     text: str, unit: str | None = None, *, bare: bool = False
 ) -> Quantity:
     """Read a quantity such as ``3.3V``, ``22uF``, ``90degC/W`` or ``1k``.
+
+    The number may have a power of ten, as in ``1e-07 F``.
 
     Args:
         text: What the design says.
@@ -138,7 +147,10 @@ def parse_quantity(
             )
         got = unit
     value = Decimal(found.group(1)).scaleb(exponent)
-    return Quantity(float(value), got)
+    scaled = float(value)
+    if not math.isfinite(scaled):
+        raise QuantityError(f"{text!r} is too large to represent as a finite number")
+    return Quantity(scaled, got)
 
 
 def format_quantity(quantity: Quantity) -> str:

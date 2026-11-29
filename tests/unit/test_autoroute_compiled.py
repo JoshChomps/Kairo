@@ -80,3 +80,136 @@ def test_the_compiled_search_routes_a_board_as_the_python_search_does(
     assert {k: v for k, v in fast_stats.items() if k not in times} == {
         k: v for k, v in slow_stats.items() if k not in times
     }
+
+
+def test_compiled_ffi_rejects_bad_dimensions_and_bounds_with_value_error() -> None:
+    from array import array
+
+    from kairo import _fast
+
+    search = _fast.Search(8)
+    foes = [array("i", [0] * 4), array("i", [0] * 4), array("i", [0] * 4)]
+    use = array("i", [0] * 8)
+    history = array("d", [0.0] * 8)
+    moves = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    turn = [0.0, 0.2, 0.5]
+
+    bad_cases: tuple[dict[str, Any], ...] = (
+        {"nx": 0, "ny": 2},
+        {"sources": [999]},
+        {"foes": []},
+        {"use_": array("i", [0] * 2)},
+        {"history": array("d", [0.0] * 2)},
+        {"turn": [0.0]},
+    )
+    for kwargs in bad_cases:
+        args: dict[str, Any] = {
+            "nx": 2,
+            "ny": 2,
+            "layers": 2,
+            "sources": [0],
+            "goal": {3},
+            "bbox": (0, 0, 1, 1),
+            "window": (0, 0, 1, 1),
+            "foes": foes,
+            "number": 1,
+            "use_": use,
+            "history": history,
+            "present": 1.0,
+            "weight": 1.0,
+            "via_cost": 4.0,
+            "wrong": 1.0,
+            "moves": moves,
+            "steps": (1.0, 1.4),
+            "turn": turn,
+            "own": set(),
+            "hard": False,
+            "grazes": None,
+            "pad_of": {},
+            "wide": None,
+            "far": [],
+            "ring": [(0, 0)],
+            "drilled": set(),
+            "hole_ring": [(0, 0)],
+            **kwargs,
+        }
+        with pytest.raises(ValueError):
+            search.find(**args)
+
+    # Window extending beyond the grid is clamped instead of indexing out of bounds.
+    found = search.find(
+        2,
+        2,
+        2,
+        [0],
+        {3},
+        (0, 0, 1, 1),
+        (-5, -5, 50, 50),
+        foes,
+        1,
+        use,
+        history,
+        1.0,
+        1.0,
+        4.0,
+        1.0,
+        moves,
+        (1.0, 1.4),
+        turn,
+        set(),
+        False,
+        None,
+        {},
+        None,
+        [],
+        [(0, 0)],
+        set(),
+        [(0, 0)],
+    )
+    assert found is not None and found[-1] == 3
+
+    grazer = _fast.Grazer([(1, 0, 0, (0.0, 0.0, 1.0, 1.0), None, None)])
+    with pytest.raises(ValueError):
+        grazer.grazes(
+            [array("i", [0] * 4)],
+            -1,
+            2,
+            [0.0, 1.0],
+            [0.0, 1.0],
+            set(),
+            [0.2],
+            0.2,
+            0.1,
+            1.0,
+        )
+    with pytest.raises(ValueError):
+        grazer.grazes(
+            [array("i", [0] * 4)], 2, 2, [0.0], [0.0, 1.0], set(), [0.2], 0.2, 0.1, 1.0
+        )
+
+    arr = _fast.Arrangement(
+        [[((0, 0, 1, 1), [])]],
+        [[]],
+        [[]],
+        array("q", [0]),
+        array("q", [0]),
+        array("q", [0]),
+        array("b", [1]),
+        0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.1,
+        0.1,
+    )
+    with pytest.raises(ValueError):
+        arr.fits(5, 0, 0, 0)
+    with pytest.raises(ValueError):
+        arr.take(5)
+    with pytest.raises(ValueError):
+        arr.free(5)
+    with pytest.raises(ValueError):
+        arr.local(5)
+    with pytest.raises(ValueError):
+        arr.recount([5])

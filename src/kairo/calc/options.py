@@ -368,7 +368,8 @@ def compare_options(
         "requirements": _requirements_text(req),
         "basis": (
             "Nominal figures at the end of the input range where each is "
-            "worst; tolerances are judged later by plan_design. No candidate "
+            "worst; tolerances are judged later by analyze (action 'plan'). No "
+            "candidate "
             "is chosen here: choose from the fails and the figures, and say "
             "which was chosen and why."
         ),

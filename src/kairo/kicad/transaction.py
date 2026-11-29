@@ -122,9 +122,19 @@ class Session:
         """Start with nothing read and nothing to undo."""
         self.folder = folder
         self._seen: dict[Path, str | None] = {}
-        self._steps: list[_Step] = []
         self._count = _last_backup(folder / BACKUP_FOLDER)
-        self._written = _read_record(folder / WRITTEN_RECORD)
+        self._written, self._steps = _read_record(folder / WRITTEN_RECORD, folder)
+        root = folder.resolve()
+        for step in self._steps:
+            for path in (*step.replaced, *step.created):
+                key = path.relative_to(root).as_posix()
+                if key in self._written:
+                    self._seen[path] = self._written[key]
+
+    @property
+    def can_undo(self) -> bool:
+        """Whether this session has a recorded write left to undo."""
+        return bool(self._steps)
 
     def read(self, name: str) -> str:
         """Read a project file and remember what it held.
@@ -276,7 +286,25 @@ class Session:
         with contextlib.suppress(OSError):
             record = self.folder / WRITTEN_RECORD
             record.parent.mkdir(parents=True, exist_ok=True)
-            body = {"version": 1, "files": dict(sorted(self._written.items()))}
+            steps = [
+                {
+                    "replaced": {
+                        self._key(target): self._key(kept)
+                        for target, kept in step.replaced.items()
+                    },
+                    "created": [self._key(path) for path in step.created],
+                    "before": {
+                        self._key(path): digest for path, digest in step.before.items()
+                    },
+                }
+                for step in self._steps
+            ]
+            body: dict[str, object] = {
+                "version": 1,
+                "files": dict(sorted(self._written.items())),
+            }
+            if steps:
+                body["steps"] = steps
             _write_atomically(record, json.dumps(body, indent=1).encode("utf-8"))
 
     def _put_back(self, step: _Step) -> None:
@@ -312,22 +340,83 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_record(path: Path) -> dict[str, str]:
-    """The digests an earlier session recorded; none if there is no good record."""
+def _read_record(path: Path, folder: Path) -> tuple[dict[str, str], list[_Step]]:
+    """The digests and undo steps an earlier session recorded; empty if unreadable."""
     try:
         body: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return {}, []
     if not isinstance(body, dict):
-        return {}
-    files = cast("dict[str, object]", body).get("files")
+        return {}, []
+    mapping = cast("dict[str, object]", body)
+    files = mapping.get("files")
     if not isinstance(files, dict):
-        return {}
-    return {
+        return {}, []
+    digests = {
         str(name): digest
         for name, digest in cast("dict[object, object]", files).items()
         if isinstance(digest, str)
     }
+    return digests, _read_steps(mapping.get("steps"), folder.resolve())
+
+
+def _inside(root: Path, relative: str) -> Path | None:
+    """Resolve ``relative`` inside ``root``, or return ``None`` if it escapes."""
+    if not relative:
+        return None
+    target = (root / relative).resolve()
+    if not target.is_relative_to(root) or target == root:
+        return None
+    return target
+
+
+def _read_steps(raw: object, root: Path) -> list[_Step]:
+    """Parse persisted undo steps, dropping the stack if any step is invalid."""
+    if not isinstance(raw, list):
+        return []
+    steps: list[_Step] = []
+    for entry in cast("list[object]", raw):
+        if not isinstance(entry, dict):
+            return []
+        item = cast("dict[str, object]", entry)
+        replaced_raw = item.get("replaced")
+        created_raw = item.get("created")
+        before_raw = item.get("before")
+        if (
+            not isinstance(replaced_raw, dict)
+            or not isinstance(created_raw, list)
+            or not isinstance(before_raw, dict)
+        ):
+            return []
+        replaced: dict[Path, Path] = {}
+        for target_rel, kept_rel in cast("dict[object, object]", replaced_raw).items():
+            if not isinstance(target_rel, str) or not isinstance(kept_rel, str):
+                return []
+            target = _inside(root, target_rel)
+            kept = _inside(root, kept_rel)
+            if target is None or kept is None or not kept.is_file():
+                return []
+            replaced[target] = kept
+        created: list[Path] = []
+        for rel in cast("list[object]", created_raw):
+            if not isinstance(rel, str):
+                return []
+            target = _inside(root, rel)
+            if target is None:
+                return []
+            created.append(target)
+        before: dict[Path, str | None] = {}
+        for rel, digest in cast("dict[object, object]", before_raw).items():
+            if not isinstance(rel, str) or (
+                digest is not None and not isinstance(digest, str)
+            ):
+                return []
+            target = _inside(root, rel)
+            if target is None:
+                return []
+            before[target] = digest
+        steps.append(_Step(replaced, created, before))
+    return steps
 
 
 def _last_backup(folder: Path) -> int:

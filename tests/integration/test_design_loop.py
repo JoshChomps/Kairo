@@ -58,30 +58,35 @@ def test_the_example_goes_from_design_to_checked_project_and_back(
                 return result.structured_content
 
             seen["tools"] = {t.name for t in (await client.list_tools()).tools}
-            seen["schema"] = await call("design_schema")
-            seen["plan"] = await call("plan_design", design=design)
-            seen["applied"] = await call("apply_design", design=design, folder=folder)
-            seen["summary"] = await call("project_summary", project=folder)
-            seen["net"] = await call("trace_net", project=folder, net="+3V3")
-            seen["verified"] = await call("verify_design", folder=folder)
-            seen["review"] = await call("review_project", folder=folder)
+            seen["schema"] = await call("library", action="schema")
+            seen["plan"] = await call("analyze", action="plan", design=design)
+            seen["applied"] = await call(
+                "design", action="apply", design=design, folder=folder
+            )
+            seen["summary"] = await call("project", action="summary", project=folder)
+            seen["net"] = await call(
+                "project", action="trace_net", project=folder, net="+3V3"
+            )
+            seen["verified"] = await call("analyze", action="verify", folder=folder)
+            seen["review"] = await call("design", action="review", folder=folder)
             seen["edited"] = await call(
-                "edit_design",
+                "design",
+                action="edit",
                 folder=folder,
                 operations=[
                     {"op": "set_param", "ref": "R1", "name": "value", "value": "2k2"}
                 ],
             )
-            seen["after_edit"] = await call("read_schematic", project=folder)
-            seen["undone"] = await call("undo", folder=folder)
-            seen["after_undo"] = await call("read_schematic", project=folder)
-            seen["report"] = await call("accuracy_report", design=design)
+            seen["after_edit"] = await call("project", action="read", project=folder)
+            seen["undone"] = await call("design", action="undo", folder=folder)
+            seen["after_undo"] = await call("project", action="read", project=folder)
+            seen["report"] = await call("analyze", action="accuracy", design=design)
         return seen
 
     seen = asyncio.run(talk())
-    # The write tier offers every tool, make_board included.
+    # The write tier offers every consolidated tool, board included.
     assert set(seen["tools"]) == set(TOOL_DOCS)
-    assert "make_board" in seen["tools"]
+    assert "board" in seen["tools"]
     assert seen["plan"]["can_apply"] is True
 
     review = seen["review"]

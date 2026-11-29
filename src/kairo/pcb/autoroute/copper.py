@@ -15,6 +15,7 @@ from itertools import pairwise
 
 from kairo.pcb.autoroute.grid import _MOVES, Grid, _Near, _Net, _Shape
 from kairo.pcb.board_writer import Track, Via
+from kairo.pcb.geometry import Point
 from kairo.pcb.specctra import NetClass
 
 # -- copper --------------------------------------------------------------------
@@ -80,19 +81,41 @@ def _copper(
                     corners = _straightened(
                         grid, chunk, foes[net.klass], number, use, own, steer
                     )
+                    poly: list[Point] = []
+                    limit = grid.pitch * 1.5
                     for a, b in pairwise(corners):
                         ga = grid.at(*grid.split(a)[:2])
                         gb = grid.at(*grid.split(b)[:2])
+                        prefer = b in net.exact and a not in net.exact
                         points = _dogleg(
                             net.exact.get(a) or ga,
                             net.exact.get(b) or gb,
                             (gb[0] - ga[0], gb[1] - ga[1]),
-                            jog_first=b in net.exact and a not in net.exact,
+                            jog_first=prefer,
                         )
-                        for start, end in pairwise(points):
-                            if start != end:
-                                tracks.append(Track(start, end, drawn, layer, net.name))
-                                track_of.append((net.name, index))
+                        prev = list(poly)
+                        tail = points[1:] if prev and prev[-1] == points[0] else points
+                        cand = _unfold_acute([*prev, *tail], limit)
+                        if (
+                            prev
+                            and len(points) == 3
+                            and _acute_count(cand) > _acute_count(prev)
+                        ):
+                            alt = _dogleg(
+                                net.exact.get(a) or ga,
+                                net.exact.get(b) or gb,
+                                (gb[0] - ga[0], gb[1] - ga[1]),
+                                jog_first=not prefer,
+                            )
+                            alt_tail = alt[1:] if prev[-1] == alt[0] else alt
+                            cand_alt = _unfold_acute([*prev, *alt_tail], limit)
+                            if _acute_count(cand_alt) < _acute_count(cand):
+                                cand = cand_alt
+                        poly = cand
+                    for start, end in pairwise(_drop_collinear(poly)):
+                        if start != end:
+                            tracks.append(Track(start, end, drawn, layer, net.name))
+                            track_of.append((net.name, index))
     return tracks, vias, track_of + via_of
 
 
@@ -141,6 +164,115 @@ def _dogleg(
     else:
         bend = (start[0] + s * ux, start[1] + s * uy)
     return [start, (round(bend[0], 4), round(bend[1], 4)), end]
+
+
+def _is_acute(p0: Point, p1: Point, p2: Point) -> bool:
+    """Whether turning from ``p0 -> p1`` to ``p1 -> p2`` is sharper than 90 degrees."""
+    v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+    v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+    if (v1x == 0 and v1y == 0) or (v2x == 0 and v2y == 0):
+        return False
+    return v1x * v2x + v1y * v2y < -1e-9
+
+
+def _acute_count(poly: Sequence[Point]) -> int:
+    return sum(
+        _is_acute(poly[i - 1], poly[i], poly[i + 1]) for i in range(1, len(poly) - 1)
+    )
+
+
+def _intersect_lines(a0: Point, a1: Point, b0: Point, b1: Point) -> Point | None:
+    """Intersection of infinite lines ``a0-a1`` and ``b0-b1``, or ``None``."""
+    ax, ay = a1[0] - a0[0], a1[1] - a0[1]
+    bx, by = b1[0] - b0[0], b1[1] - b0[1]
+    det = ax * by - ay * bx
+    if abs(det) < 1e-12:
+        return None
+    dx, dy = b0[0] - a0[0], b0[1] - a0[1]
+    t = (dx * by - dy * bx) / det
+    return (round(a0[0] + t * ax, 4), round(a0[1] + t * ay, 4))
+
+
+def _is_octilinear(a: Point, b: Point) -> bool:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length == 0:
+        return True
+    off = min(abs(dx), abs(dy), abs(abs(dx) - abs(dy)) / math.sqrt(2.0))
+    return off <= _STRAIGHT * length
+
+
+def _same_dir(a: Point, b: Point, ref_a: Point, ref_b: Point) -> bool:
+    return (b[0] - a[0]) * (ref_b[0] - ref_a[0]) + (b[1] - a[1]) * (
+        ref_b[1] - ref_a[1]
+    ) > 1e-12
+
+
+def _unfold_acute(poly: list[Point], limit: float) -> list[Point]:
+    """Remove interior acute hairpins introduced by adjacent off-grid doglegs."""
+    pts = [p for k, p in enumerate(poly) if k == 0 or p != poly[k - 1]]
+    changed = True
+    while changed and len(pts) >= 3:
+        changed = False
+        for i in range(1, len(pts) - 1):
+            if not _is_acute(pts[i - 1], pts[i], pts[i + 1]):
+                continue
+            if i >= 2 and i + 2 < len(pts):
+                q = _intersect_lines(pts[i - 2], pts[i - 1], pts[i + 1], pts[i + 2])
+                if (
+                    q is not None
+                    and math.dist(q, pts[i]) <= limit
+                    and _same_dir(pts[i - 2], q, pts[i - 2], pts[i - 1])
+                    and _same_dir(q, pts[i + 2], pts[i + 1], pts[i + 2])
+                    and not _is_acute(pts[i - 2], q, pts[i + 2])
+                    and (i < 3 or not _is_acute(pts[i - 3], pts[i - 2], q))
+                    and (i + 3 >= len(pts) or not _is_acute(q, pts[i + 2], pts[i + 3]))
+                ):
+                    mid = [] if q in (pts[i - 2], pts[i + 2]) else [q]
+                    pts = pts[: i - 1] + mid + pts[i + 2 :]
+                    changed = True
+                    break
+            if (
+                (
+                    math.dist(pts[i - 1], pts[i]) <= limit
+                    or math.dist(pts[i], pts[i + 1]) <= limit
+                )
+                and (
+                    _is_octilinear(pts[i - 1], pts[i + 1])
+                    or math.dist(pts[i - 1], pts[i + 1]) <= limit / 2.0
+                )
+                and (i < 2 or not _is_acute(pts[i - 2], pts[i - 1], pts[i + 1]))
+                and (
+                    i + 2 >= len(pts)
+                    or not _is_acute(pts[i - 1], pts[i + 1], pts[i + 2])
+                )
+            ):
+                pts = pts[:i] + pts[i + 1 :]
+                changed = True
+                break
+    return pts
+
+
+def _drop_collinear(poly: Sequence[Point]) -> list[Point]:
+    """Drop duplicate and strictly forward-collinear interior points."""
+    out: list[Point] = []
+    for pt in poly:
+        if out and out[-1] == pt:
+            continue
+        while len(out) >= 2:
+            a, b = out[-2], out[-1]
+            v1x, v1y = b[0] - a[0], b[1] - a[1]
+            v2x, v2y = pt[0] - b[0], pt[1] - b[1]
+            n1, n2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if (
+                v1x * v2x + v1y * v2y > 0
+                and abs(v1x * v2y - v1y * v2x) <= 1e-9 * n1 * n2
+            ):
+                out.pop()
+            else:
+                break
+        out.append(pt)
+    return out
 
 
 def _legalize(

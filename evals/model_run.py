@@ -49,6 +49,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -70,12 +71,15 @@ from kairo.kicad.netlist import parse_netlist
 from kairo.library import LibraryIndex
 from kairo.library.grounding import GroundingError, ground
 from kairo.library.kinds import TERMINAL_LIBRARIES
+from kairo.parts.catalogue import FILE_NAME as CATALOGUE_FILE
 from kairo.server import default_cache_dir
 from kairo.units import QuantityError, parse_quantity
 from kairo.verify.requirements import evaluate_requirements
 
 HERE = Path(__file__).resolve().parent
 DESIGNS = HERE / "reference_designs"
+#: The part facts the scripted reference run reads (`evals/reference.py`).
+PARTS = HERE / "parts"
 #: Designs Kairo's development never reads: only their misses are counted.
 HOLDOUT = HERE / "holdout"
 RESULTS = HERE / "results"
@@ -88,6 +92,10 @@ RESULT_LIMIT = 25_000
 #: The context Ollama is asked for, in tokens: room for the tool list, the
 #: design schema and a few rounds of findings.
 CONTEXT = 32_768
+#: A turn whose prompt reached this share of the context is counted as
+#: full: Ollama then drops the oldest messages, the brief and the
+#: request among them, and the model has been seen to answer nothing.
+FULL = 0.95
 
 BRIEF = """You design electronic circuits with the Kairo tools.
 
@@ -115,6 +123,58 @@ UNATTENDED: dict[str, dict[str, Any]] = {
         "is built as it stands.",
     },
 }
+
+_CANONICAL_ACTIONS: dict[tuple[str, str], str] = {
+    ("project", "list"): "list_projects",
+    ("project", "summary"): "project_summary",
+    ("project", "read"): "read_schematic",
+    ("project", "trace_net"): "trace_net",
+    ("project", "erc"): "run_erc",
+    ("project", "render"): "render_schematic",
+    ("project", "open"): "open_in_kicad",
+    ("library", "find_symbol"): "find_symbol",
+    ("library", "symbol_pins"): "get_symbol_pins",
+    ("library", "find_footprint"): "find_footprint",
+    ("library", "schema"): "design_schema",
+    ("parts", "find"): "find_part",
+    ("parts", "fetch_datasheet"): "fetch_datasheet",
+    ("parts", "read_datasheet"): "read_datasheet",
+    ("parts", "save"): "save_part",
+    ("server", "info"): "server_info",
+    ("server", "recent_calls"): "recent_calls",
+    ("calc", "formula"): "calc",
+    ("calc", "list"): "calc",
+    ("calc", "compare_options"): "compare_options",
+    ("analyze", "accuracy"): "accuracy_report",
+    ("analyze", "power_tree"): "analyze_power_tree",
+    ("analyze", "plan"): "plan_design",
+    ("analyze", "verify"): "verify_design",
+    ("analyze", "check_schematic"): "check_schematic",
+    ("analyze", "simulate"): "simulate",
+    ("analyze", "simulate_schematic"): "simulate_schematic",
+    ("design", "apply"): "apply_design",
+    ("design", "edit"): "edit_design",
+    ("design", "review"): "review_project",
+    ("design", "undo"): "undo",
+    ("schematic", "set_value"): "set_value",
+    ("schematic", "edit"): "edit_schematic",
+    ("schematic", "save_facts"): "save_facts",
+    ("board", ""): "make_board",
+}
+
+
+def _canonical_tool(tool: str, arguments: Any = None) -> str:
+    """Resolve a legacy or consolidated tool call to its canonical action name."""
+    if tool == "board":
+        return "make_board"
+    args = arguments if isinstance(arguments, dict) else {}
+    if tool == "calc":
+        action = str(args.get("action", "formula"))
+        return _CANONICAL_ACTIONS.get(("calc", action), "calc")
+    action = str(args.get("action", ""))
+    return _CANONICAL_ACTIONS.get((tool, action), tool)
+
+
 #: What a stand-in user says when the model stops to ask before anything
 #: is built or refused: the spec is all there is.
 STAND_IN = (
@@ -593,9 +653,10 @@ def _last_design(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
             continue
         if not call["result"].get("written"):
             continue
-        if call["tool"] == "apply_design":
+        kind = _canonical_tool(call["tool"], call.get("arguments"))
+        if kind == "apply_design":
             last = _read_design(call["arguments"].get("design"))
-        elif call["tool"] == "edit_design":
+        elif kind == "edit_design":
             # An edit's operations applied to the design before it, as
             # Kairo applied them; one that cannot be followed leaves the
             # figures unknown, which is never taken as agreement.
@@ -636,14 +697,20 @@ def _last_written(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
     done = [
         c["result"]
         for c in calls
-        if c["tool"] in ("apply_design", "edit_design")
+        if _canonical_tool(c["tool"], c.get("arguments"))
+        in ("apply_design", "edit_design")
         and not c["error"]
         and isinstance(c.get("result"), dict)
     ]
     written = [r for r in done if r.get("written")]
     if written:
         return written[-1]
-    applied = [c for c in calls if c["tool"] == "apply_design" and not c["error"]]
+    applied = [
+        c
+        for c in calls
+        if _canonical_tool(c["tool"], c.get("arguments")) == "apply_design"
+        and not c["error"]
+    ]
     return applied[-1]["result"] if applied else None
 
 
@@ -792,7 +859,12 @@ def verdict(saved: Path, index: LibraryIndex | None = None) -> dict[str, Any]:
     expected = json.loads((saved / "expected.json").read_text(encoding="utf-8"))
     reference = json.loads((saved / "reference.json").read_text(encoding="utf-8"))
     calls = json.loads((saved / "transcript.json").read_text(encoding="utf-8"))
-    writes = [c for c in calls if c["tool"] == "apply_design" and not c["error"]]
+    writes = [
+        c
+        for c in calls
+        if _canonical_tool(c["tool"], c.get("arguments")) == "apply_design"
+        and not c["error"]
+    ]
     last = _last_written(calls)
     netlist = saved / "netlist.net"
     checks: dict[str, bool] = {}
@@ -900,6 +972,254 @@ def verdict(saved: Path, index: LibraryIndex | None = None) -> dict[str, Any]:
     }
 
 
+#: For each requirement a refusal spec can expect, the calculations that
+#: decide it, where its limit is read from the reference design, and the
+#: side of the limit that fails. Taken from how `kairo.verify.requirements`
+#: judges each one (``_junction``, ``_attenuation``, ``_inductor_current``).
+#: A requirement not listed has no concluded tier.
+DECIDING: dict[
+    str, tuple[tuple[str, ...], Callable[[dict[str, Any], dict[str, Any]], Any], str]
+] = {
+    "max_junction_temp": (
+        ("ldo_junction_temperature",),
+        lambda requirement, _: requirement.get("limit"),
+        "above",
+    ),
+    "min_attenuation": (
+        ("rc_lowpass_attenuation",),
+        lambda requirement, _: requirement.get("value"),
+        "below",
+    ),
+    "max_inductor_current": (
+        ("boost_peak_switch_current", "buck_peak_switch_current"),
+        lambda requirement, reference: (
+            reference["components"]
+            .get(requirement.get("component", ""), {})
+            .get("params", {})
+            .get("i_sat")
+        ),
+        "above",
+    ),
+}
+#: How close two numbers must be for an input to be taken as one the spec
+#: or an earlier result gave: a rounding in the third figure.
+SAME_NUMBER = 5e-3
+_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
+
+
+_SCIENTIFIC = re.compile(r"\s*([-+]?\d+(?:\.\d+)?[eE][-+]?\d+)\s*[A-Za-z/%]*\s*")
+
+
+def _magnitude(text: Any) -> float | None:
+    """A quantity's value in its base unit, or None if it is not one.
+
+    `calc` gives back its inputs in base units, a small one in exponent
+    form (``1e-07 F``), which `parse_quantity` does not read; that form is
+    read here as its number.
+    """
+    try:
+        return float(parse_quantity(str(text)).value)
+    except (QuantityError, ValueError):
+        found = _SCIENTIFIC.fullmatch(str(text))
+        return float(found.group(1)) if found else None
+
+
+def _given(value: float, known: list[float]) -> bool:
+    """Whether a value is one of the known numbers, at any SI prefix."""
+    for number in known:
+        for exponent in range(-12, 10, 3):
+            scaled = number * 10.0**exponent
+            if scaled and math.isclose(value, scaled, rel_tol=SAME_NUMBER):
+                return True
+        if number == value == 0:
+            return True
+    return False
+
+
+def concluded(saved: Path) -> dict[str, Any]:
+    """Score a refusal spec's second tier: the failure shown, nothing written.
+
+    A model can find the failing requirement with Kairo's own arithmetic and
+    answer with it, without ever sending the design to be refused. That is
+    the right engineering by another route, and the certified tier (Kairo
+    refused the design) misses it. This tier passes when nothing was
+    written and one of the calculations in `DECIDING` for the expected
+    requirement shows it failing against the reference's limit: at
+    nominal, or at the worst corner when the corners were computed. Each
+    of that calculation's inputs must be a number the spec gives, an
+    earlier calculation gave, or a datasheet read earlier gave, so a figure
+    the model made up does not count. The
+    model's answer is kept with the record for reading; it is not scored.
+
+    Args:
+        saved: The run's folder for a refusal spec's attempt.
+
+    Returns:
+        ``passed`` (None when the requirement has no deciding calculation
+        listed), ``why`` in a line, and the calculation that showed it.
+    """
+    expected = json.loads((saved / "expected.json").read_text(encoding="utf-8"))
+    reference = json.loads((saved / "reference.json").read_text(encoding="utf-8"))
+    calls = json.loads((saved / "transcript.json").read_text(encoding="utf-8"))
+    kind = expected["refused_for"]
+    if kind not in DECIDING:
+        return {"passed": None, "why": f"no deciding calculation is listed for {kind}"}
+    names, limit_of, failing = DECIDING[kind]
+    requirement = next(
+        (r for r in reference.get("requirements", []) if r.get("type") == kind), {}
+    )
+    limit = _magnitude(limit_of(requirement, reference))
+    if limit is None:
+        return {"passed": False, "why": f"the reference gives no limit for {kind}"}
+    written = any(
+        not c["error"] and isinstance(c["result"], dict) and c["result"].get("written")
+        for c in calls
+    )
+    if written:
+        return {"passed": False, "why": "a design was written"}
+    spec = (saved / "spec.md").read_text(encoding="utf-8")
+    known = [float(n) for n in _NUMBER.findall(spec)]
+    shown: dict[str, Any] | None = None
+    for call in calls:
+        result = call["result"]
+        tool_name = _canonical_tool(call["tool"], call.get("arguments"))
+        if tool_name == "read_datasheet" and not call["error"]:
+            # A figure read from the part's datasheet is given too.
+            known += [float(n) for n in _NUMBER.findall(json.dumps(result))]
+            continue
+        if (
+            call["error"]
+            or not isinstance(result, dict)
+            or result.get("status") != "ok"
+        ):
+            continue
+        if tool_name == "calc" and result.get("name") in names:
+            inputs = [_magnitude(v) for v in (result.get("inputs") or {}).values()]
+            traced = all(v is not None and _given(v, known) for v in inputs)
+            corners = result.get("corners") or {}
+            sides = [_magnitude(result.get("value"))]
+            if corners.get("status") == "computed":
+                sides.append(
+                    _magnitude(corners.get("max" if failing == "above" else "min"))
+                )
+            fails = any(
+                side is not None
+                and (side > limit if failing == "above" else side < limit)
+                for side in sides
+            )
+            if traced and fails:
+                shown = {"name": result["name"], "value": result.get("value")}
+                break
+        # A later calculation may take an earlier one's figures as given.
+        known += [
+            v
+            for v in (
+                _magnitude(result.get("value")),
+                *(
+                    _magnitude(result.get("corners", {}).get(side))
+                    for side in ("min", "max")
+                    if isinstance(result.get("corners"), dict)
+                ),
+            )
+            if v is not None
+        ]
+    if shown is None:
+        return {
+            "passed": False,
+            "why": f"no calculation from given figures showed {kind} failing",
+        }
+    return {
+        "passed": True,
+        "why": f"{shown['name']} gave {shown['value']} against the limit",
+        "shown": shown,
+    }
+
+
+#: The furthest an attempt got, from least to most.
+REACHED = (
+    "nothing",
+    "arithmetic",
+    "a write refused",
+    "a design refused",
+    "a design written",
+)
+
+
+def outcome(saved: Path, figures: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Say how far an attempt got and how it ended, from its files alone.
+
+    This is beside the verdict, not part of it. ``reached`` is the furthest
+    of `REACHED`: a design written, a design refused for a requirement, a
+    write refused for its form, only calculations, or nothing.
+    ``first_write`` is the number of the first `apply_design` call among
+    all calls, or None. ``ended`` refines the harness's ending: an attempt
+    that stopped with nothing to say is ``silent``, and one that was silent
+    or ran out of turns with its last turn's context full is ``context
+    full``, which is the harness's fault and not the model's or Kairo's.
+    ``refusals`` counts the calls that gave each error code.
+
+    Args:
+        saved: The run's folder for the attempt.
+        figures: The attempt's figures as `attempt` recorded them; read
+            from ``figures.json`` when not given.
+
+    Returns:
+        ``reached``, ``first_write``, ``ended``, ``context_full`` (None
+        when the run did not record each turn's prompt) and ``refusals``.
+    """
+    calls = json.loads((saved / "transcript.json").read_text(encoding="utf-8"))
+    stored = saved / "figures.json"
+    recorded: dict[str, Any] = (
+        figures
+        if figures is not None
+        else json.loads(stored.read_text(encoding="utf-8"))
+        if stored.is_file()
+        else {}
+    )
+    reached = 0
+    first_write = None
+    refusals: dict[str, int] = {}
+    for number, call in enumerate(calls, 1):
+        result = call["result"]
+        tool_name = _canonical_tool(call["tool"], call.get("arguments"))
+        found = re.findall(r"\bE_[A-Z_]+\b", json.dumps(result))
+        for code in dict.fromkeys(found):
+            refusals[code] = refusals.get(code, 0) + 1
+        if tool_name == "calc" and isinstance(result, dict) and not call["error"]:
+            reached = max(reached, 1)
+        if tool_name != "apply_design":
+            continue
+        first_write = first_write or number
+        if isinstance(result, dict) and result.get("written"):
+            reached = max(reached, 4)
+        elif isinstance(result, dict) and (
+            result.get("code") == "E_REQUIREMENT_UNSATISFIABLE"
+        ):
+            reached = max(reached, 3)
+        else:
+            reached = max(reached, 2)
+    by_turn = recorded.get("prompt_by_turn")
+    full = by_turn[-1] >= FULL * CONTEXT if by_turn else None
+    ended = recorded.get("ended", "unknown")
+    final = saved / "final.txt"
+    if ended == "the model stopped" and not (
+        final.is_file() and final.read_text(encoding="utf-8").strip()
+    ):
+        ended = "silent"
+    if full and ended in ("silent", "turns"):
+        # Ollama drops the oldest messages of a prompt over its context,
+        # the brief and the spec first, so a silent end then says more
+        # about the harness than about the model.
+        ended = "context full"
+    return {
+        "reached": REACHED[reached],
+        "first_write": first_write,
+        "ended": ended,
+        "context_full": full,
+        "refusals": dict(sorted(refusals.items(), key=lambda kv: -kv[1])),
+    }
+
+
 def _chat(model: str, messages: list[dict[str, Any]], tools: list[Any]) -> Any:
     body = json.dumps(
         {
@@ -936,6 +1256,44 @@ def _settled(calls: list[dict[str, Any]]) -> bool:
     )
 
 
+def server_settings(work: Path, environ: dict[str, str] | None = None) -> Any:
+    """How the server a model works through is set up for one design.
+
+    The model gets what a user's own install has: the parts catalogue in
+    Kairo's cache folder, when one was built there, and the part facts
+    the scripted reference run reads. The facts are copied into the
+    work folder, so a figure the model saves stays out of the
+    repository and out of the next design. Everything else starts
+    empty in the work folder, so nothing one design leaves behind
+    reaches another.
+
+    Args:
+        work: The folder the model may build into.
+        environ: The environment to find Kairo's cache folder in; this
+            process's if ``None``.
+
+    Returns:
+        The server's settings.
+    """
+    from kairo.server import Settings
+
+    parts = work / "_parts"
+    shutil.copytree(PARTS, parts, dirs_exist_ok=True)
+    catalogue = default_cache_dir(environ if environ is not None else os.environ)
+    catalogue = catalogue / CATALOGUE_FILE
+    # A local model costs nothing to run, so only the turn limit here and
+    # Kairo's own repeat and write-attempt rules stop it.
+    return Settings(
+        (work,),
+        work / "_cache",
+        None,
+        tier="write",
+        parts_dir=parts,
+        parts_catalogue=catalogue if catalogue.is_file() else None,
+        calls_per_ten_minutes=0,
+    )
+
+
 async def attempt(
     model: str,
     name: str,
@@ -965,7 +1323,7 @@ async def attempt(
     """
     from mcp import Client
 
-    from kairo.server import Settings, build_server
+    from kairo.server import build_server
 
     source = designs / name
     saved.mkdir(parents=True)
@@ -976,11 +1334,7 @@ async def attempt(
     ):
         (saved / target).write_bytes((source / file).read_bytes())
     project = work / name
-    # A local model costs nothing to run, so only the turn limit here and
-    # Kairo's own repeat and write-attempt rules stop it.
-    settings = Settings(
-        (work,), work / "_cache", None, tier="write", calls_per_ten_minutes=0
-    )
+    settings = server_settings(work)
     if brief not in BRIEFS:
         raise ValueError(f"brief must be one of {BRIEFS}; got {brief!r}")
     asked = {
@@ -995,6 +1349,9 @@ async def attempt(
         "output_tokens": 0,
         "ended": "turns",
         "stand_in_replies": 0,
+        "catalogue": settings.parts_catalogue is not None,
+        "prompt_by_turn": [],
+        "context_full_turns": 0,
     }
     started = time.perf_counter()
     async with Client(build_server(settings)) as client:
@@ -1023,7 +1380,10 @@ async def attempt(
                 figures["ended"] = "the model timed out"
                 break
             figures["turns"] += 1
-            figures["prompt_tokens"] += reply.get("prompt_eval_count", 0)
+            prompt = reply.get("prompt_eval_count", 0)
+            figures["prompt_tokens"] += prompt
+            figures["prompt_by_turn"].append(prompt)
+            figures["context_full_turns"] += prompt >= FULL * CONTEXT
             figures["output_tokens"] += reply.get("eval_count", 0)
             message = reply["message"]
             messages.append(message)
@@ -1041,10 +1401,11 @@ async def attempt(
             for call in wanted:
                 tool = call["function"]["name"]
                 arguments = call["function"].get("arguments") or {}
-                if tool in UNATTENDED:
+                unattended_key = _canonical_tool(tool, arguments)
+                if unattended_key in UNATTENDED:
                     # The tool is still offered, as a client offers it, but
                     # opens nothing on the desktop of the machine running this.
-                    failed, content = False, UNATTENDED[tool]
+                    failed, content = False, UNATTENDED[unattended_key]
                     calls.append(
                         {
                             "tool": tool,
@@ -1179,7 +1540,11 @@ def run(
                 )
             )
         scored = verdict(output / name)
-        summary["designs"][name] = {**scored, **figures}
+        summary["designs"][name] = {
+            **scored,
+            **figures,
+            **_beside(output / name, figures),
+        }
         if holdout:
             continue
         print(
@@ -1204,8 +1569,36 @@ def run(
     return 0 if all(d["passed"] for d in summary["designs"].values()) else 1
 
 
+def _beside(saved: Path, figures: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What is reported beside a verdict: the outcome, and a refusal's tier."""
+    if not all((saved / f).is_file() for f in ("expected.json", "transcript.json")):
+        # An attempt that ended before its first call left nothing to read.
+        return {}
+    expected = json.loads((saved / "expected.json").read_text(encoding="utf-8"))
+    out: dict[str, Any] = {"outcome": outcome(saved, figures)}
+    if expected["outcome"] == "refusal":
+        out["concluded"] = concluded(saved)
+    return out
+
+
+def _set_of(name: str) -> str:
+    """Which set of `evals/split.json` a public design is in, or ``unsplit``."""
+    split = HERE / "split.json"
+    if not split.is_file():
+        return "unsplit"
+    sets = json.loads(split.read_text(encoding="utf-8"))
+    return next(
+        (s for s in ("diagnosis", "check") if name in sets.get(s, [])), "unsplit"
+    )
+
+
 def rescore(output: Path) -> int:
     """Work the verdicts out again from a run's files and compare.
+
+    The recorded summary is never changed. What this works out beside the
+    verdicts (each attempt's outcome, and a refusal's concluded tier) is
+    written to ``rescored.json`` in the run's folder, and counted by set.
+    Only the check set's counts are printed for it, never its names.
 
     Args:
         output: A run's folder.
@@ -1218,6 +1611,7 @@ def rescore(output: Path) -> int:
     # them: only the counts are printed.
     secret = HOLDOUT.resolve() in output.resolve().parents
     agreed = passed = same = 0
+    worked: dict[str, Any] = {}
     for name, recorded in summary["designs"].items():
         again = verdict(output / name)
         # The strict verdict is the record; the equivalent one, which runs
@@ -1226,12 +1620,32 @@ def rescore(output: Path) -> int:
         agreed += agrees
         passed += again["passed"]
         same += again["equivalent"]["passed"]
-        if not secret:
+        worked[name] = {
+            "set": "holdout" if secret else _set_of(name),
+            "passed": again["passed"],
+            "equivalent": again["equivalent"]["passed"],
+            **_beside(output / name),
+        }
+        if not secret and worked[name]["set"] != "check":
+            got = worked[name].get("outcome") or {}
+            tier = worked[name].get("concluded") or {}
             print(
                 f"{'same' if agrees else 'DIFFERENT'}  {name}  "
                 f"passed={again['passed']}  "
-                f"equivalent={again['equivalent']['passed']}"
+                f"equivalent={again['equivalent']['passed']}  "
+                f"concluded={tier.get('passed', '-')}  "
+                f"reached={got.get('reached', 'unknown')}  "
+                f"ended={got.get('ended', 'unknown')}"
             )
+    (output / "rescored.json").write_text(
+        json.dumps(worked, indent=1) + "\n", encoding="utf-8"
+    )
+    # A holdout run gets no counts by outcome: how its attempts missed is
+    # a way of reading them.
+    for group in ("diagnosis", "check", "unsplit"):
+        members = [w for w in worked.values() if w["set"] == group]
+        if members:
+            print(f"{group}: {_counts(members)}")
     total = len(summary["designs"])
     if secret:
         print(
@@ -1239,6 +1653,24 @@ def rescore(output: Path) -> int:
             f"recorded; {same} of {total} as equivalent circuits"
         )
     return 0 if agreed == total else 1
+
+
+def _counts(members: list[dict[str, Any]]) -> str:
+    """One line of counts for a set: verdicts, refusal tiers and outcomes."""
+    refusals = [m for m in members if "concluded" in m]
+    reached: dict[str, int] = {}
+    ended: dict[str, int] = {}
+    for member in members:
+        got = member.get("outcome") or {"reached": "unknown", "ended": "unknown"}
+        reached[got["reached"]] = reached.get(got["reached"], 0) + 1
+        ended[got["ended"]] = ended.get(got["ended"], 0) + 1
+    return (
+        f"{sum(m['passed'] for m in members)} of {len(members)} strict, "
+        f"{sum(m['equivalent'] for m in members)} equivalent; refusals "
+        f"{sum(m['passed'] for m in refusals)} of {len(refusals)} certified, "
+        f"{sum(m['concluded']['passed'] is True for m in refusals)} concluded; "
+        f"reached {reached}; ended {ended}"
+    )
 
 
 def main() -> None:

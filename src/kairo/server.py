@@ -37,7 +37,7 @@ from mcp.server.mcpserver.prompts import Prompt
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as ListedTool
 
-from kairo import __version__, progress, protocol, provenance
+from kairo import TIERS, __version__, progress, protocol, provenance
 from kairo.calllog import CallLog
 from kairo.design_tools import DesignTools
 from kairo.guard import CALLS_PER_WINDOW, CallGuard, LoopError
@@ -61,13 +61,12 @@ from kairo.library import (
     install_variables,
     read_library_table,
 )
+from kairo.library.resolve import pin_form
 from kairo.library.tables import Kind
 from kairo.refusal import refusal
 from kairo.spice.circuit import Engine
 from kairo.spice.engines import find_simulator
 
-#: The permission tiers, least first. A server offers its tier and below.
-TIERS = ("read", "propose", "write")
 #: Most projects, components, nets or pins returned by one call.
 PAGE_SIZE = 100
 #: Most ERC violations returned by one call.
@@ -120,6 +119,8 @@ class Settings:
         tools_dir: The folder holding Freerouting and its Java, for
             make_board; the ``tools`` folder in the cache folder if
             ``None``.
+        lazy_tools: Start with only ``kairo_start`` registered and reveal
+            the tier's toolset via ``tools/list_changed`` once started.
     """
 
     allowed_roots: tuple[Path, ...]
@@ -134,6 +135,7 @@ class Settings:
     calls_per_ten_minutes: int = CALLS_PER_WINDOW
     bundle_dir: Path | None = None
     tools_dir: Path | None = None
+    lazy_tools: bool = False
 
 
 def default_cache_dir(environ: Mapping[str, str]) -> Path:
@@ -181,403 +183,161 @@ class ToolDoc:
         )
 
 
+_FIND_FILTERS = frozenset(
+    {
+        "package",
+        "tolerance",
+        "dielectric",
+        "v_rating",
+        "p_rating",
+        "i_sat",
+        "topology",
+        "v_in",
+        "i_out",
+    }
+)
+
+LAZY_START_DOC = ToolDoc(
+    what=(
+        "Load Kairo's electronics tools and workflow for a circuit, "
+        "schematic, or PCB task."
+    ),
+    needs="Nothing; optional reason summarizing the circuit task.",
+    limits="Registers this server's tier tools once and notifies tools/list_changed.",
+    not_for="Non-electronics chats.",
+)
+
 TOOL_DOCS: dict[str, ToolDoc] = {
-    "list_projects": ToolDoc(
-        what="List the KiCad projects (.kicad_pro) under the allowed roots.",
-        needs="Nothing.",
+    "project": ToolDoc(
+        what=(
+            "Work with KiCad projects on disk: list, summary, read "
+            "(components/nets), trace_net, erc, render, open."
+        ),
+        needs="action; project for all actions except list; net for trace_net.",
         limits=(
-            f"{PAGE_SIZE} a page; skips hidden, package and backup folders; at "
-            f"most {SEARCH_BUDGET:,} entries searched (see searched_all)."
+            f"{PAGE_SIZE}/page ({VIOLATIONS_PER_PAGE} ERC violations); "
+            f"{SEARCH_BUDGET:,} entry search budget; read-only."
         ),
-        not_for="Looking inside a project: project_summary, read_schematic.",
+        not_for=(
+            "Library lookup (library), checks (analyze), edits (design, schematic)."
+        ),
     ),
-    "project_summary": ToolDoc(
+    "library": ToolDoc(
         what=(
-            "A project's sheets, part and net counts, power nets, ERC status, "
-            "and what keeps it from opening the same on another computer."
+            "Search KiCad libraries and schemas: find_symbol, symbol_pins, "
+            "find_footprint, schema (design|patch|board|simulate)."
         ),
-        needs="A project under an allowed root.",
-        limits="Counts and names only; run_erc=false skips the slow ERC.",
-        not_for="Parts or nets (read_schematic, trace_net); violations (run_erc).",
-    ),
-    "read_schematic": ToolDoc(
-        what=(
-            "A schematic's parts (ref, value, footprint, symbol, sheet) or nets "
-            "(name, pin count), from KiCad's netlist, with both totals."
-        ),
-        needs="A project under an allowed root.",
-        limits=f"One list per call (what); {PAGE_SIZE} a page; no coordinates.",
-        not_for="One net's pins (trace_net); a symbol's pins (get_symbol_pins).",
-    ),
-    "trace_net": ToolDoc(
-        what="Every pin on one net: ref, number, name, electrical type.",
-        needs="The net's exact name from read_schematic (e.g. /ANT, GND).",
-        limits=f"{PAGE_SIZE} a page; an unknown name lists the closest.",
-        not_for="Finding nets; use read_schematic.",
-    ),
-    "find_symbol": ToolDoc(
-        what=(
-            "Search KiCad's symbol libraries by words; gives Library:Name, "
-            "description, pin and unit counts."
-        ),
-        needs="Words. The first call may take ~30 s to index.",
+        needs="action; query for searches; lib_id for symbol_pins; part for schema.",
         limits=(
-            "Every word must match (else all but one, noted); 50 results; "
-            "global libraries only."
+            "50 search results, 100 pins/page, global libraries only; first "
+            "call indexes (~30 s)."
         ),
-        not_for="Pin names and numbers; use get_symbol_pins.",
+        not_for="Parts in a schematic (project) or part numbers (parts).",
     ),
-    "get_symbol_pins": ToolDoc(
+    "parts": ToolDoc(
         what=(
-            "A symbol's exact pins: number, name, type, unit, alternates. The "
-            "only source of pins; never recall them from memory."
-        ),
-        needs="The exact Library:Name from find_symbol.",
-        limits=f"{PAGE_SIZE} a page; an unknown name lists the closest.",
-        not_for="Pins of a part in a schematic; use trace_net.",
-    ),
-    "find_footprint": ToolDoc(
-        what="Search KiCad's footprint libraries by words; Library:Name and pads.",
-        needs="Words.",
-        limits="As find_symbol: every word, 50 results, global libraries.",
-        not_for="Symbols; use find_symbol.",
-    ),
-    "run_erc": ToolDoc(
-        what=(
-            "KiCad's electrical rules check, classed clean, findings, "
-            "malformed or unavailable; only clean passes. Missing-library "
-            "findings are counted apart."
-        ),
-        needs="A project under an allowed root.",
-        limits=(
-            f"{VIOLATIONS_PER_PAGE} violations a page, errors first; read "
-            "by_type first, filter with violation_type. Page 1 without a "
-            "filter reruns KiCad. Nothing is waived."
-        ),
-        not_for="Connectivity; use trace_net.",
-    ),
-    "design_schema": ToolDoc(
-        what=(
-            "The design's JSON schema, parameter names with units, and the "
-            "rules. part: 'patch' (edit_design's operations), 'board', 'all'."
-        ),
-        needs="Nothing. Read once before writing a design.",
-        limits="About 19,000 characters; fixed for the session: never call again.",
-        not_for="Pin names; use get_symbol_pins.",
-    ),
-    "accuracy_report": ToolDoc(
-        what=(
-            "What a design's results rest on: each tolerance and its source, "
-            "each requirement's result and what would resolve it, and each "
-            "part's simulation model."
-        ),
-        needs="A design as design_schema describes.",
-        limits="Reads only; writes and simulates nothing.",
-        not_for="Structure or drawing problems; use plan_design.",
-    ),
-    "fetch_datasheet": ToolDoc(
-        what="Download and keep a part's datasheet PDF for read_datasheet.",
-        needs="part (Library:Name or catalogue number) or url; network.",
-        limits="Refuses a link that gives a web page; fetches a link once.",
-        not_for="Reading it; use read_datasheet on the file it names.",
-    ),
-    "read_datasheet": ToolDoc(
-        what=(
-            "A datasheet's MIN/TYP/MAX table rows with unit and page: a chip's "
-            "limits no catalogue holds (reference range, current limit, "
-            "absolute maximums)."
-        ),
-        needs="A PDF under an allowed root or from fetch_datasheet; search words.",
-        limits=(
-            "MIN/MAX tables only; names may be split, check figures against "
-            "the page. 40 rows a call; name pages (a whole PDF takes ~15 s)."
-        ),
-        not_for="Resistors, capacitors, inductors, LEDs; use find_part.",
-    ),
-    "save_part": ToolDoc(
-        what=(
-            "Keep a part's datasheet figures by part number; any design or "
-            "drawing naming it (params.mpn, an MPN field) then uses them."
+            "Catalogue parts and datasheet PDFs: find, fetch_datasheet, "
+            "read_datasheet, save (propose+ tier)."
         ),
         needs=(
-            "mpn, manufacturer, document, revision, facts: {param: {value, "
-            "page, limit?: min|max}}. A typical and its spread are two params "
-            "(v_ref, v_ref_tolerance)."
-        ),
-        limits="Unreviewed until a person marks them; never alters a reviewed one.",
-        not_for="A figure for one design only; state it in the design.",
-        tier="propose",
-    ),
-    "find_part": ToolDoc(
-        what=(
-            "Real resistors, capacitors, inductors and LEDs of one value, "
-            "regulators by output, with part numbers, tolerance, ratings, "
-            "stock. Put the number in params.mpn and Kairo takes its figures."
-        ),
-        needs=(
-            "kind: resistor|capacitor|inductor|led|regulator; value: 10k, "
-            "100nF, 15uH, 2V (LED), 3.3V (regulator, with topology "
-            "ldo|buck|boost, v_in, i_out)."
+            "action; kind+value or queries for find; part/url for fetch; "
+            "file for read_datasheet; record for save."
         ),
         limits=(
-            "A dated catalogue snapshot, not the datasheet; regulators' "
-            "figures are for choosing only. 20 a call."
+            "20 parts/call (25 queries/batch), 40 datasheet rows/call; never "
+            "modifies reviewed facts."
         ),
-        not_for="Symbols and footprints; use find_symbol, find_footprint.",
+        not_for="KiCad symbols or footprints (library), circuit checks (analyze).",
+    ),
+    "server": ToolDoc(
+        what=(
+            "Server build info (version, commit, stale/rebuild status, tools) "
+            "or recent_calls."
+        ),
+        needs="action ('info' or 'recent_calls'); optional limit, tool, failed_only.",
+        limits=(
+            "Last 200 calls, arguments cut at 300 chars; unknown values say 'unknown'."
+        ),
+        not_for="Checking designs (analyze) or reading projects (project).",
     ),
     "calc": ToolDoc(
         what=(
-            "One cited formula: value, worst case over tolerances, accuracy "
-            "block. Never do this arithmetic yourself."
-        ),
-        needs="name and inputs as text with units, tolerance after ('10k 1%').",
-        limits="An input with no tolerance makes the worst case unverified.",
-        not_for="A whole design; use analyze_power_tree.",
-        tier="propose",
-    ),
-    "compare_options": ToolDoc(
-        what=(
-            "Each candidate topology's heat, efficiency, headroom, ripple and "
-            "part count at its worst input, and the requirements it fails. "
-            "Chooses none."
+            "Sourced formula math (action 'formula' or 'list') and topology "
+            "compare_options."
         ),
         needs=(
-            'requirements: v_in ("5V" or {min, max}), v_out, i_out, limits. '
-            "candidates: {topology, label, params}, params from the datasheet "
-            'as {"value", "source"}; a wrong name lists the right.'
+            "action; name+inputs (e.g. '10k 1%') for formula; "
+            "requirements+candidates for compare_options."
         ),
-        limits="Nominal; a missing figure is named in to_resolve.",
-        not_for="Checking a design; use plan_design.",
+        limits=(
+            "No tolerance leaves worst case unverified; compare_options chooses none."
+        ),
+        not_for="Whole-design checks or simulation (analyze).",
         tier="propose",
     ),
-    "analyze_power_tree": ToolDoc(
+    "analyze": ToolDoc(
         what=(
-            "Each rail's current and regulator's load; each requirement pass, "
-            "fail or unverified; Kairo's review (faults, suggestions)."
+            "Check or simulate designs/schematics without writing: accuracy, "
+            "power_tree, plan, verify, check_schematic, simulate, simulate_schematic."
         ),
-        needs="A design as design_schema describes.",
-        limits="Unsolvable branches are reported unknown. Writes nothing.",
-        not_for="Pins or the drawing; use plan_design.",
+        needs=(
+            "action; design for accuracy/power_tree/plan/simulate; folder for "
+            "verify; project for *_schematic; request for simulate*."
+        ),
+        limits=(
+            "Writes nothing; worst-case passes only; missing models/facts stay "
+            "open; 20 plan findings, 60 sim metrics."
+        ),
+        not_for="Single formulas (calc) or writing files (design, schematic, board).",
         tier="propose",
     ),
-    "simulate": ToolDoc(
+    "design": ToolDoc(
         what=(
-            "Simulate a design in ngspice and Xyce: op, tran (peak, overshoot, "
-            "rise, settling, inrush, ripple), ac (gain, cutoff, loop margins), "
-            "dc; judged against limits at the worst case; graphs saved."
+            "Build, edit, review, or undo a Kairo design project: apply, edit, "
+            "review, undo."
         ),
         needs=(
-            "design, and request: {analysis: {kind, duration, f_start, f_stop, "
-            "temperatures, ripple_from}, stimuli: [{net, kind: "
-            "dc|step|ac|sine, value, ...}], limits: [{metric, net|ref, "
-            "max|min}], monte_carlo?, loop?: {pin, into}}. Quantities as "
-            "text with units."
+            "action, folder; design for apply; operations for edit (library "
+            "schema 'patch'). Ask user before first write."
         ),
         limits=(
-            "A limit passes only at the worst case; a missing tolerance or "
-            "esr leaves it unverified, as does any regulator or diode model "
-            "in tran or ac. Unmodelled parts are left open and named. "
-            "monte_carlo decides nothing. 60 metrics."
+            "12 write attempts/project, stops after 3 stalled failures: stop "
+            "and tell the user; failed checks write nothing."
         ),
-        not_for="Calculated pass or fail; use analyze_power_tree.",
-        tier="propose",
+        not_for=(
+            "Human-drawn schematics (schematic), PCB layout (board), checks (analyze)."
+        ),
+        tier="write",
     ),
-    "simulate_schematic": ToolDoc(
-        what="Simulate named parts of a drawn schematic, as simulate does.",
-        needs=(
-            "project, parts (refs), request as simulate, facts as "
-            "check_schematic: the ground net, model values, loads."
-        ),
-        limits=(
-            "Only the named parts; chips without models are open. simulate's "
-            "limits apply. Writes nothing."
-        ),
-        not_for="A Kairo design (simulate); rail currents (check_schematic).",
-        tier="propose",
-    ),
-    "check_schematic": ToolDoc(
+    "schematic": ToolDoc(
         what=(
-            "Check a drawn schematic: its netlist plus stated facts give each "
-            "rail's current and each requirement's result; lists supply nets "
-            "with no role; Kairo's review (faults, suggestions)."
+            "Byte-preserving edits and kept facts on drawn KiCad 10 "
+            "schematics: set_value, edit (add_part/remove_part/reconnect), save_facts."
         ),
         needs=(
-            "project; facts laid out as a design's nets, components (params, "
-            "source, limits), loads, requirements."
+            "action, project; ref+value for set_value; operations for edit; "
+            "facts for save_facts."
         ),
-        limits=(
-            "Nothing is guessed: no facts, no rails. Pins by number. Writes "
-            "nothing. Kept facts (save_facts) apply, yours over them."
+        limits="KiCad confirms every edit or restores; refuses reused/unsaved sheets.",
+        not_for=(
+            "Kairo designs (design), PCB layout (board), read-only checks (analyze)."
         ),
-        not_for="Changing it (set_value, edit_schematic); Kairo designs.",
-        tier="propose",
+        tier="write",
     ),
-    "plan_design": ToolDoc(
+    "board": ToolDoc(
         what=(
-            "Check a design without writing: pins, structure, drawing, "
-            "requirements; says whether apply_design would proceed."
+            "Place, pour, route, DRC-check, and export fab/JLCPCB files for a "
+            "built PCB."
         ),
         needs=(
-            "A design as design_schema describes, or as lines of text: "
-            "design NAME / net NAME power 5V: R1.1 / R1 resistor 10k 0603. "
-            "draft: true checks only the wiring."
+            "folder and a design with board (library schema 'board'), passed "
+            "or built via design."
         ),
         limits=(
-            "Wiring first: pins on no net, one-pin nets. KiCad's checks run "
-            "on apply. 20 findings."
+            "Takes minutes (~6 for 250 parts); keeps places unless replace_places=true."
         ),
-        not_for="Writing; use apply_design once the plan is clean.",
-        tier="propose",
-    ),
-    "verify_design": ToolDoc(
-        what="Recheck a project built this run against its design, with KiCad.",
-        needs="A project apply_design wrote in this server run.",
-        limits="This run's projects only. 20 findings.",
-        not_for="Other projects; use run_erc and read_schematic.",
-        tier="propose",
-    ),
-    "apply_design": ToolDoc(
-        what=(
-            "Build a design into a KiCad project and check it with KiCad; on "
-            "any failure nothing is written. A wired copy goes in wired/."
-        ),
-        needs=(
-            "A design plan_design accepts; a new folder under an allowed root "
-            "or one built this run. Ask the user before the first write."
-        ),
-        limits=(
-            "12 attempts per project per run; after 3 failures in a row "
-            "without improvement it refuses: stop and tell the user."
-        ),
-        not_for="Small changes to a built project; use edit_design.",
+        not_for="Hand-routed boards or designs without board specs.",
         tier="write",
-    ),
-    "edit_design": ToolDoc(
-        what=(
-            "Patch a project built this run (add, connect, disconnect, set, "
-            "remove; see design_schema 'patch'), rebuild and check; a failed "
-            "check restores every file."
-        ),
-        needs="A project apply_design wrote in this server run.",
-        limits="apply_design's attempt limits. Reports lines changed.",
-        not_for="Projects Kairo did not build, or edited in KiCad since.",
-        tier="write",
-    ),
-    "review_project": ToolDoc(
-        what=(
-            "A built project in one look: results, to_resolve, the circuit in "
-            "words, parts with reasons, the sheet's images, a checklist."
-        ),
-        needs="A project apply_design wrote in this server run.",
-        limits="Reasons are shown, never checked.",
-        not_for="Other projects; use check_schematic.",
-        tier="write",
-    ),
-    "save_facts": ToolDoc(
-        what="Keep a drawn schematic's facts in its project for later checks.",
-        needs="project; facts as check_schematic; replace: true drops the old.",
-        limits="Merged by net and part; facts that do not fit are refused.",
-        not_for="Kairo designs, whose facts are in the design.",
-        tier="write",
-    ),
-    "set_value": ToolDoc(
-        what=(
-            "Change one part's value in a drawn schematic, every other byte "
-            "kept; KiCad confirms nothing else changed, else it is undone."
-        ),
-        needs="project, ref, value.",
-        limits=(
-            "Values only. Refuses a reused sheet, and a schematic open with "
-            "unsaved changes."
-        ),
-        not_for="Kairo designs; use edit_design.",
-        tier="write",
-    ),
-    "edit_schematic": ToolDoc(
-        what=(
-            "Add or remove a part, or move a pin to another net, in a drawn "
-            "KiCad 10 schematic, moving nothing else; KiCad confirms exactly "
-            "that changed, else it is undone."
-        ),
-        needs=(
-            "project; operations (all or none): {op:'add_part', ref, lib_id, "
-            "value, pins:{pin: net}, footprint?, no_connect?:[pin], "
-            "beside?:ref, sheet?:file}, {op:'remove_part', ref}, "
-            "{op:'reconnect', pin:'R5.2', net}. Nets as read_schematic names."
-        ),
-        limits=(
-            "Multi-unit parts are added whole (pins by number where names "
-            "repeat). Not Net-(...) nets, pins wires pass through, reused "
-            "sheets or unsaved open schematics."
-        ),
-        not_for="A value alone (set_value); Kairo designs (edit_design).",
-        tier="write",
-    ),
-    "make_board": ToolDoc(
-        what=(
-            "A built project's PCB in one call: placed, poured, routed, and "
-            "checked by KiCad against its classes and rules. Returns ready, "
-            "blockers, unrouted nets; a ready board gets fab files, JLCPCB's "
-            "included."
-        ),
-        needs=(
-            "A project from apply_design (or the design), with board: size, "
-            "layers, sides, edges, pours, net_classes, rules (design_schema "
-            "'board'). engine: 'freerouting' for Freerouting."
-        ),
-        limits=(
-            "Minutes (~6 for 250 parts). Places are kept; "
-            "replace_places: true redoes them. undo restores the files."
-        ),
-        not_for="Hand-placed boards (it replaces the board file).",
-        tier="write",
-    ),
-    "undo": ToolDoc(
-        what="Put a project back as before the last apply or edit.",
-        needs="A project written this server run, not edited in KiCad since.",
-        limits="One step per call.",
-        not_for="Edits made in KiCad; refused.",
-        tier="write",
-    ),
-    "render_schematic": ToolDoc(
-        what="Draw each sheet as an SVG file and return the paths.",
-        needs="A project under an allowed root.",
-        limits="A picture is never evidence a design is correct.",
-        not_for="Reading parts or nets; use read_schematic.",
-    ),
-    "server_info": ToolDoc(
-        what=(
-            "Which Kairo build is serving: version, commit, folder, whether "
-            "it needs a restart or an extension rebuild, tier, roots, and the "
-            "programs found."
-        ),
-        needs="Nothing.",
-        limits="What it cannot read is 'unknown', never guessed.",
-        not_for="Checking designs. Call first when a tool seems missing or stale.",
-    ),
-    "recent_calls": ToolDoc(
-        what="This server's latest calls and each tool's counts, times, failures.",
-        needs="Nothing.",
-        limits="The last 200 calls; text cut at 300 characters.",
-        not_for="Undoing. Read after a refusal before repeating the call.",
-    ),
-    "go": ToolDoc(
-        what=(
-            "The steps to follow when the user asks to design or check a "
-            "circuit, in any words."
-        ),
-        needs="What the user asked, in their words.",
-        limits="The same steps for every request: call once per request.",
-        not_for="Doing the work; it only says what to do.",
-    ),
-    "open_in_kicad": ToolDoc(
-        what="Open a project in the KiCad window on this computer.",
-        needs="A screen and a project's .kicad_pro under an allowed root.",
-        limits=(
-            "Changes nothing. KiCad cannot be told to reload: after a change "
-            "the person reverts or reopens; the result says so."
-        ),
-        not_for="Judging a design; use render_schematic.",
     ),
 }
 
@@ -616,6 +376,13 @@ class Workspace:
         self._erc: dict[Path, tuple[object, ErcResult]] = {}
         self._index: LibraryIndex | None = index
         self._index_notes: list[str] = []
+
+    def close(self) -> None:
+        """Close any library index connection opened for this workspace."""
+        with self._lock:
+            if self._index is not None:
+                self._index.close()
+                self._index = None
 
     def list_projects(self, page: int = 1) -> dict[str, Any]:
         """List KiCad projects under the allowed roots.
@@ -793,10 +560,9 @@ class Workspace:
             "symbols": [
                 {
                     "lib_id": s.lib_id,
-                    "description": s.description,
-                    "keywords": s.keywords,
+                    "description": _brief(s.description),
                     "pin_count": s.pin_count,
-                    "unit_count": s.unit_count,
+                    **({"unit_count": s.unit_count} if s.unit_count > 1 else {}),
                 }
                 for s in found
             ],
@@ -860,6 +626,18 @@ class Workspace:
             "unit_count": symbol.unit_count,
             "unit_note": "unit 0 means the pin is in every unit",
             **_page("pins", pins, page, PAGE_SIZE),
+            # The part's pins to fill in, so a model writes nets against the
+            # library's names rather than recalling them.
+            "form": pin_form(symbol),
+            "form_note": (
+                "Copy form into the part as pins and give each pin its net, "
+                'or "no_connect" to leave it open.'
+                + (
+                    " It is unit 1's; give unit for another."
+                    if symbol.unit_count > 1
+                    else ""
+                )
+            ),
             "notes": list(self._index_notes),
         }
 
@@ -886,8 +664,7 @@ class Workspace:
             "footprints": [
                 {
                     "lib_id": f.lib_id,
-                    "description": f.description,
-                    "tags": f.tags,
+                    "description": _brief(f.description),
                     "pad_count": f.pad_count,
                 }
                 for f in found
@@ -1017,6 +794,8 @@ class Workspace:
         Raises:
             ToolError: ``E_PATH_NOT_ALLOWED`` if it is outside every root.
         """
+        if "\x00" in folder:
+            raise ToolError("E_PATH_NOT_ALLOWED: path contains a null byte")
         path = Path(folder).resolve()
         if not any(path.is_relative_to(root) for root in self._roots):
             raise ToolError(
@@ -1085,7 +864,7 @@ class Workspace:
             raise ToolError(
                 f"E_PROJECT_NOT_FOUND: expected a .kicad_pro or root .kicad_sch "
                 f"file, or a project folder; {schematic} does not exist. "
-                "list_projects shows what is there."
+                "project (action 'list') shows what is there."
             )
         return schematic
 
@@ -1239,8 +1018,8 @@ def erc_report(
     if not active and page > 1:
         raise ToolError(
             f"E_PAGE_OUT_OF_RANGE: this run is {result.status.value} "
-            f"({result.reason}) and has no violations to page; call run_erc "
-            "with page 1."
+            f"({result.reason}) and has no violations to page; call project "
+            "(action 'erc') with page 1."
         )
     violations = [
         {
@@ -1327,16 +1106,19 @@ def _scale_note(kicad_version: str | None) -> list[str]:
 
 
 #: What every session that loads Kairo carries (`build_server`).
-INSTRUCTIONS = (
-    "Kairo designs and checks KiCad circuits. Take pins only from "
-    "get_symbol_pins or trace_net, numbers only from calc and the analysis "
-    "tools. An unverified result or an ERC that is not clean is no pass: "
-    "give its to_resolve lines unchanged. " + protocol.INSTRUCTION
-)
+#: What a write-tier server tells every client; other tiers have their own.
+INSTRUCTIONS = protocol.instructions("write")
+
+
+def _require[T](value: T | None, param: str, action: str) -> T:
+    """Return ``value`` or raise ``E_ARG_MISSING`` naming ``action`` and ``param``."""
+    if value is None:
+        raise ToolError(f"E_ARG_MISSING: action {action!r} requires {param}.")
+    return value
 
 
 def build_server(settings: Settings) -> MCPServer:
-    """Build the MCP server with every read-tier tool registered.
+    """Build the MCP server with the tier's consolidated domain tools registered.
 
     Args:
         settings: The allowed roots, cache folder and kicad-cli to use.
@@ -1347,7 +1129,7 @@ def build_server(settings: Settings) -> MCPServer:
     if settings.tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}; got {settings.tier!r}")
     workspace = Workspace(settings)
-    design = DesignTools(workspace)
+    design_tools = DesignTools(workspace)
     started = provenance.capture()
     calls = CallLog(settings.cache_dir)
     server = _LeanServer(
@@ -1356,7 +1138,11 @@ def build_server(settings: Settings) -> MCPServer:
         # Every session that loads Kairo carries these, so they hold only
         # the rules every call needs; go's steps and each result say the
         # rest (default margins, refusals, when to stop) where they apply.
-        instructions=INSTRUCTIONS,
+        instructions=(
+            protocol.lazy_instructions()
+            if settings.lazy_tools
+            else protocol.instructions(settings.tier)
+        ),
     )
     # One design tool runs at a time: they share sessions and the index.
     design_lock = threading.Lock()
@@ -1370,9 +1156,6 @@ def build_server(settings: Settings) -> MCPServer:
                 return function(*args, **kwargs)
 
         return call
-
-    def steps(request: str = "") -> dict[str, Any]:
-        return protocol.go(settings.tier, request)
 
     def server_info() -> dict[str, Any]:
         return {
@@ -1392,52 +1175,421 @@ def build_server(settings: Settings) -> MCPServer:
     ) -> dict[str, Any]:
         return calls.recent(limit, tool, failed_only)
 
+    def project_tool(
+        action: Literal[
+            "list", "summary", "read", "trace_net", "erc", "render", "open"
+        ],
+        project: str | None = None,
+        what: Literal["components", "nets"] = "components",
+        net: str | None = None,
+        run_erc: bool = True,
+        violation_type: str | None = None,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        if action == "list":
+            return workspace.list_projects(page=page)
+        target = _require(project, "project", action)
+        if action == "summary":
+            return workspace.project_summary(target, run_erc=run_erc)
+        if action == "read":
+            return workspace.read_schematic(target, what=what, page=page)
+        if action == "trace_net":
+            return workspace.trace_net(target, _require(net, "net", action), page=page)
+        if action == "erc":
+            return workspace.run_erc(target, page=page, violation_type=violation_type)
+        if action == "render":
+            return workspace.render_schematic(target)
+        return workspace.open_in_kicad(target)
+
+    def library_tool(
+        action: Literal["find_symbol", "symbol_pins", "find_footprint", "schema"],
+        query: str | None = None,
+        lib_id: str | None = None,
+        part: str = "design",
+        limit: int = 10,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        if action == "find_symbol":
+            return workspace.find_symbol(_require(query, "query", action), limit=limit)
+        if action == "symbol_pins":
+            return workspace.get_symbol_pins(
+                _require(lib_id, "lib_id", action), page=page
+            )
+        if action == "find_footprint":
+            return workspace.find_footprint(
+                _require(query, "query", action), limit=limit
+            )
+        with design_lock:
+            return design_tools.design_schema(part=part)
+
+    def _find_filters(given: dict[str, Any] | None) -> dict[str, Any]:
+        if given is None:
+            return {}
+        unknown = sorted(set(given) - _FIND_FILTERS)
+        if unknown:
+            raise ToolError(
+                "E_PART_QUERY: unknown filter(s): "
+                f"{', '.join(unknown)}. Allowed: "
+                f"{', '.join(sorted(_FIND_FILTERS))}"
+            )
+        return dict(given)
+
+    def _run_parts(
+        action: str,
+        kind: str | None,
+        value: str | None,
+        filters: dict[str, Any] | None,
+        queries: list[dict[str, Any]] | None,
+        part: str | None,
+        url: str | None,
+        file: str | None,
+        search: str | None,
+        pages: list[int] | int | str | None,
+        record: dict[str, Any] | None,
+        limit: int,
+    ) -> dict[str, Any]:
+        if action == "find":
+            if queries is not None:
+                if not 1 <= len(queries) <= 25:
+                    raise ToolError(
+                        "E_PART_QUERY_INVALID: queries must contain 1 to 25 items."
+                    )
+                results: list[dict[str, Any]] = []
+                for idx, item in enumerate(queries):
+                    q_kind = item.get("kind")
+                    q_value = item.get("value")
+                    if not isinstance(q_kind, str) or not q_kind.strip():
+                        raise ToolError(
+                            f"E_PART_QUERY_INVALID: queries[{idx}] requires 'kind'."
+                        )
+                    if not isinstance(q_value, str) or not q_value.strip():
+                        raise ToolError(
+                            f"E_PART_QUERY_INVALID: queries[{idx}] requires 'value'."
+                        )
+                    raw_filters = item.get("filters")
+                    if raw_filters is not None and not isinstance(raw_filters, dict):
+                        raise ToolError(
+                            f"E_PART_QUERY_INVALID: queries[{idx}].filters "
+                            "must be an object."
+                        )
+                    inline_filters = {
+                        k: v for k, v in item.items() if k in _FIND_FILTERS
+                    }
+                    unknown_keys = sorted(
+                        set(item)
+                        - {"ref", "kind", "value", "filters", "limit"}
+                        - _FIND_FILTERS
+                    )
+                    if unknown_keys:
+                        raise ToolError(
+                            f"E_PART_QUERY_INVALID: queries[{idx}] has unknown key(s): "
+                            f"{', '.join(unknown_keys)}."
+                        )
+                    merged_filters = {
+                        **_find_filters(inline_filters or None),
+                        **_find_filters(cast("dict[str, Any] | None", raw_filters)),
+                    }
+                    q_limit = item.get("limit", 3)
+                    if isinstance(q_limit, bool) or not isinstance(q_limit, int):
+                        raise ToolError(
+                            f"E_PART_QUERY_INVALID: queries[{idx}].limit "
+                            "must be an integer."
+                        )
+                    res = design_tools.find_part(
+                        q_kind, q_value, **merged_filters, limit=q_limit
+                    )
+                    if item.get("ref") is not None:
+                        res = {"ref": str(item["ref"]), **res}
+                    results.append(res)
+                return {"count": len(results), "results": results}
+            return design_tools.find_part(
+                _require(kind, "kind", action),
+                _require(value, "value", action),
+                **_find_filters(filters),
+                limit=limit,
+            )
+        if action == "fetch_datasheet":
+            return design_tools.fetch_datasheet(part=part, url=url)
+        if action == "read_datasheet":
+            return design_tools.read_datasheet(
+                _require(file, "file", action), search=search, pages=pages
+            )
+        if settings.tier == "read":
+            raise ToolError(
+                "E_TIER_DENIED: parts action 'save' requires --tier propose or write."
+            )
+        raw = _require(record, "record", action)
+        needed = ("mpn", "manufacturer", "document", "revision")
+        missing = [k for k in needed if k not in raw]
+        facts = raw.get("facts", {})
+        pin_roles = raw.get("pin_roles")
+        if missing or not isinstance(facts, dict):
+            raise ToolError(
+                "E_PART_INVALID: record needs mpn, manufacturer, document, "
+                "revision and facts (as an object) or pin_roles."
+            )
+        if not facts and not (isinstance(pin_roles, dict) and pin_roles):
+            raise ToolError(
+                "E_PART_INVALID: record needs non-empty facts or pin_roles."
+            )
+        return design_tools.save_part(
+            mpn=str(raw["mpn"]),
+            manufacturer=str(raw["manufacturer"]),
+            document=str(raw["document"]),
+            revision=str(raw["revision"]),
+            facts=cast("dict[str, Any]", facts),
+            pin_roles=cast("dict[str, str] | None", pin_roles),
+        )
+
+    def parts_read_tool(
+        action: Literal["find", "fetch_datasheet", "read_datasheet"],
+        kind: str | None = None,
+        value: str | None = None,
+        filters: dict[str, Any] | None = None,
+        queries: list[dict[str, Any]] | None = None,
+        part: str | None = None,
+        url: str | None = None,
+        file: str | None = None,
+        search: str | None = None,
+        pages: list[int] | int | str | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return _run_parts(
+            action,
+            kind,
+            value,
+            filters,
+            queries,
+            part,
+            url,
+            file,
+            search,
+            pages,
+            None,
+            limit,
+        )
+
+    def parts_propose_tool(
+        action: Literal["find", "fetch_datasheet", "read_datasheet", "save"],
+        kind: str | None = None,
+        value: str | None = None,
+        filters: dict[str, Any] | None = None,
+        queries: list[dict[str, Any]] | None = None,
+        part: str | None = None,
+        url: str | None = None,
+        file: str | None = None,
+        search: str | None = None,
+        pages: list[int] | int | str | None = None,
+        record: dict[str, Any] | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return _run_parts(
+            action,
+            kind,
+            value,
+            filters,
+            queries,
+            part,
+            url,
+            file,
+            search,
+            pages,
+            record,
+            limit,
+        )
+
+    def server_tool(
+        action: Literal["info", "recent_calls"] = "info",
+        limit: int = 20,
+        tool: str | None = None,
+        failed_only: bool = False,
+    ) -> dict[str, Any]:
+        if action == "info":
+            return server_info()
+        return recent_calls(limit=limit, tool=tool, failed_only=failed_only)
+
+    def calc_tool(
+        action: Literal["formula", "list", "compare_options"] = "formula",
+        name: str | None = None,
+        inputs: dict[str, Any] | None = None,
+        requirements: dict[str, Any] | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if action == "list":
+            return design_tools.calc("list", {})
+        if action == "compare_options":
+            return design_tools.compare_options(
+                _require(requirements, "requirements", action),
+                _require(candidates, "candidates", action),
+            )
+        calc_name = _require(name, "name", action)
+        if calc_name == "list":
+            return design_tools.calc("list", inputs or {})
+        return design_tools.calc(calc_name, _require(inputs, "inputs", action))
+
+    def analyze_tool(
+        action: Literal[
+            "accuracy",
+            "power_tree",
+            "plan",
+            "verify",
+            "check_schematic",
+            "simulate",
+            "simulate_schematic",
+        ],
+        design: dict[str, Any] | str | None = None,
+        folder: str | None = None,
+        project: str | None = None,
+        draft: bool = False,
+        request: dict[str, Any] | None = None,
+        parts: list[str] | None = None,
+        facts: dict[str, Any] | None = None,
+        nets: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if action == "accuracy":
+            return design_tools.accuracy_report(_require(design, "design", action))
+        if action == "power_tree":
+            return design_tools.analyze_power_tree(_require(design, "design", action))
+        if action == "plan":
+            return design_tools.plan_design(
+                _require(design, "design", action), draft=draft
+            )
+        if action == "verify":
+            return design_tools.verify_design(_require(folder, "folder", action))
+        if action == "check_schematic":
+            return design_tools.check_schematic(
+                _require(project, "project", action), facts=facts
+            )
+        if action == "simulate":
+            return design_tools.simulate(
+                _require(design, "design", action),
+                _require(request, "request", action),
+                nets=nets,
+            )
+        return design_tools.simulate_schematic(
+            _require(project, "project", action),
+            _require(parts, "parts", action),
+            _require(request, "request", action),
+            facts=facts,
+            nets=nets,
+        )
+
+    def design_tool(
+        action: Literal["apply", "edit", "review", "undo"],
+        folder: str,
+        design: dict[str, Any] | str | None = None,
+        operations: list[dict[str, Any]] | str | None = None,
+    ) -> dict[str, Any]:
+        if action == "apply":
+            return design_tools.apply_design(_require(design, "design", action), folder)
+        if action == "edit":
+            return design_tools.edit_design(
+                folder, _require(operations, "operations", action)
+            )
+        if action == "review":
+            return design_tools.review_project(folder)
+        return design_tools.undo(folder)
+
+    def schematic_tool(
+        action: Literal["set_value", "edit", "save_facts"],
+        project: str,
+        ref: str | None = None,
+        value: str | None = None,
+        operations: list[dict[str, Any]] | str | None = None,
+        max_changed_ratio: float | None = None,
+        facts: dict[str, Any] | None = None,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        if action == "set_value":
+            return design_tools.set_value(
+                project,
+                _require(ref, "ref", action),
+                _require(value, "value", action),
+            )
+        if action == "edit":
+            return design_tools.edit_schematic(
+                project,
+                _require(operations, "operations", action),
+                max_changed_ratio=max_changed_ratio,
+            )
+        return design_tools.save_facts(
+            project, _require(facts, "facts", action), replace=replace
+        )
+
+    def board_tool(
+        folder: str,
+        design: dict[str, Any] | str | None = None,
+        passes: int = 30,
+        effort: float = 1.0,
+        replace_places: bool = False,
+        export: bool = True,
+        engine: str = "kairo",
+    ) -> dict[str, Any]:
+        return design_tools.make_board(
+            folder,
+            design=design,
+            passes=passes,
+            effort=effort,
+            replace_places=replace_places,
+            export=export,
+            engine=engine,
+        )
+
     tools: dict[str, Callable[..., dict[str, Any]]] = {
-        "list_projects": workspace.list_projects,
-        "project_summary": workspace.project_summary,
-        "read_schematic": workspace.read_schematic,
-        "trace_net": workspace.trace_net,
-        "find_symbol": workspace.find_symbol,
-        "get_symbol_pins": workspace.get_symbol_pins,
-        "find_footprint": workspace.find_footprint,
-        "run_erc": workspace.run_erc,
-        "render_schematic": workspace.render_schematic,
-        "open_in_kicad": workspace.open_in_kicad,
-        "go": steps,
-        "server_info": server_info,
-        "recent_calls": recent_calls,
-        "design_schema": one_at_a_time(design.design_schema),
-        "find_part": one_at_a_time(design.find_part),
-        "fetch_datasheet": one_at_a_time(design.fetch_datasheet),
-        "read_datasheet": one_at_a_time(design.read_datasheet),
-        "save_part": one_at_a_time(design.save_part),
-        "accuracy_report": one_at_a_time(design.accuracy_report),
-        "calc": one_at_a_time(design.calc),
-        "compare_options": one_at_a_time(design.compare_options),
-        "analyze_power_tree": one_at_a_time(design.analyze_power_tree),
-        "plan_design": one_at_a_time(design.plan_design),
-        "simulate": one_at_a_time(design.simulate),
-        "verify_design": one_at_a_time(design.verify_design),
-        "apply_design": one_at_a_time(design.apply_design),
-        "edit_design": one_at_a_time(design.edit_design),
-        "review_project": one_at_a_time(design.review_project),
-        "check_schematic": one_at_a_time(design.check_schematic),
-        "simulate_schematic": one_at_a_time(design.simulate_schematic),
-        "save_facts": one_at_a_time(design.save_facts),
-        "set_value": one_at_a_time(design.set_value),
-        "edit_schematic": one_at_a_time(design.edit_schematic),
-        "make_board": one_at_a_time(design.make_board),
-        "undo": one_at_a_time(design.undo),
+        "project": project_tool,
+        "library": library_tool,
+        "parts": one_at_a_time(
+            parts_read_tool if settings.tier == "read" else parts_propose_tool
+        ),
+        "server": server_tool,
+        "calc": one_at_a_time(calc_tool),
+        "analyze": one_at_a_time(analyze_tool),
+        "design": one_at_a_time(design_tool),
+        "schematic": one_at_a_time(schematic_tool),
+        "board": one_at_a_time(board_tool),
     }
     offered = TIERS[: TIERS.index(settings.tier) + 1]
+    offered_names = [name for name in tools if TOOL_DOCS[name].tier in offered]
     guard = CallGuard(calls_per_window=settings.calls_per_ten_minutes)
-    for name, function in tools.items():
-        if TOOL_DOCS[name].tier in offered:
+
+    def register_all() -> None:
+        for name in offered_names:
             server.add_tool(
-                _compact(function, name, guard, calls),
+                _compact(tools[name], name, guard, calls),
                 name=name,
                 description=TOOL_DOCS[name].text(),
             )
+
+    if settings.lazy_tools:
+        start_lock = threading.Lock()
+        revealed = False
+
+        async def kairo_start(ctx: Context, reason: str = "") -> CallToolResult:
+            nonlocal revealed
+            with start_lock:
+                if not revealed:
+                    register_all()
+                    revealed = True
+            await ctx.session.send_tool_list_changed()
+            data: dict[str, Any] = {
+                "started": True,
+                "tier": settings.tier,
+                "reason": reason,
+                "tools": offered_names,
+                "workflow": protocol.instructions(settings.tier),
+            }
+            return CallToolResult(
+                content=[TextContent(type="text", text=response_text(data))],
+                structured_content=data,
+            )
+
+        server.add_tool(
+            kairo_start,
+            name="kairo_start",
+            description=LAZY_START_DOC.text(),
+        )
+    else:
+        register_all()
 
     def go(request: str = "") -> str:
         return protocol.prompt(settings.tier, request)
@@ -1571,11 +1723,13 @@ def _compact(
     call, refused or not, goes into the call log (`kairo.calllog`).
     """
 
-    def refused(exc: BaseException, began: float, arguments: str) -> CallToolResult:
+    def refused(
+        exc: BaseException, began: float, call_name: str, arguments: str
+    ) -> CallToolResult:
         result = _refused(exc)
         data: dict[str, Any] = result.structured_content or {}
         calls.record(
-            name,
+            call_name,
             time.monotonic() - began,
             "refused",
             code=str(data.get("code", "")),
@@ -1584,28 +1738,28 @@ def _compact(
         )
         return result
 
-    def work(kwargs: dict[str, Any]) -> CallToolResult:
+    def work(call_name: str, kwargs: dict[str, Any]) -> CallToolResult:
         began = time.monotonic()
         arguments = json.dumps([[], kwargs], sort_keys=True, default=str)
         shown = json.dumps(kwargs, sort_keys=True, default=str, ensure_ascii=False)
         try:
-            guard.before(name, arguments)
+            guard.before(call_name, arguments)
         except LoopError as exc:
-            return refused(exc, began, shown)
+            return refused(exc, began, call_name, shown)
         try:
             data = function(**kwargs)
         except Exception as exc:
             # A call that fails the same way each time is a loop too.
             guard.after(
-                name,
+                call_name,
                 arguments,
                 f"{type(exc).__name__}: {exc}",
                 error=str(exc).partition(":")[0][:60] or type(exc).__name__,
             )
             if isinstance(exc, ToolError):
-                return refused(exc, began, shown)
+                return refused(exc, began, call_name, shown)
             calls.record(
-                name,
+                call_name,
                 time.monotonic() - began,
                 "error",
                 code=type(exc).__name__,
@@ -1614,8 +1768,8 @@ def _compact(
             )
             raise
         text = response_text(data)
-        guard.after(name, arguments, text)
-        calls.record(name, time.monotonic() - began, "ok", arguments=shown)
+        guard.after(call_name, arguments, text)
+        calls.record(call_name, time.monotonic() - began, "ok", arguments=shown)
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
             structured_content=data,
@@ -1624,6 +1778,8 @@ def _compact(
     @functools.wraps(function)
     async def call(ctx: Context, **kwargs: Any) -> CallToolResult:
         latest = [""]
+        action = kwargs.get("action")
+        call_name = f"{name}.{action}" if isinstance(action, str) and action else name
 
         def named(stage: str) -> None:
             latest[0] = stage
@@ -1637,12 +1793,12 @@ def _compact(
 
         def run() -> None:
             try:
-                outcome.append(work(kwargs))
+                outcome.append(work(call_name, kwargs))
             except Exception as exc:
                 outcome.append(exc)
 
         async with anyio.create_task_group() as group:
-            group.start_soon(progress.heartbeat, send, name, lambda: latest[0])
+            group.start_soon(progress.heartbeat, send, call_name, lambda: latest[0])
             with progress.listening(named):
                 # Not abandoned on cancel: a write half done is worse than
                 # one finished that nobody reads.
@@ -1828,6 +1984,39 @@ def _vocabulary(query: str) -> list[str]:
     """Notes for words in a query that KiCad's libraries name otherwise."""
     words = query.lower().replace("_", " ").split()
     return [note for word, note in VOCABULARY.items() if any(word in w for w in words)]
+
+
+#: A web address in a library description.
+_URL = re.compile(r"\s*\(?https?://\S+?(?=[,)\s]|$)\)?,?")
+
+#: Words KiCad's generated footprints all end with, which tell a model nothing.
+_GENERATED = re.compile(r",?\s*generated with kicad-footprint-generator\S*", re.I)
+
+#: Where a generated footprint's body size came from, in parentheses.
+_BODY_SOURCE = re.compile(r"[,.]?\s*\(Body size[^)]*\)", re.I)
+
+#: The longest description a search row keeps.
+BRIEF = 160
+
+
+def _brief(description: str) -> str:
+    """A library description as a search row shows it.
+
+    A search returns up to 50 rows and a model reads every one, so each
+    keeps its description without the web addresses, body-size sources and
+    generator's note KiCad's own footprints carry, cut at a word to
+    `BRIEF` characters.
+    The keywords and tags are left out of the row: they decide what
+    matches, and mostly repeat the description. get_symbol_pins gives a
+    symbol's whole description.
+    """
+    text = _URL.sub(" ", _BODY_SOURCE.sub("", description))
+    text = _GENERATED.sub("", text)
+    text = re.sub(r"\(\s*[,:]?\s*\)", "", text)
+    text = re.sub(r"\s+([,)])", r"\1", re.sub(r"\s+", " ", text)).strip(" ,")
+    if len(text) <= BRIEF:
+        return text
+    return text[:BRIEF].rsplit(" ", 1)[0].rstrip(",;: ") + "..."
 
 
 def _limit(limit: int) -> int:

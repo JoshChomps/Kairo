@@ -118,6 +118,7 @@ PROTOTYPE = (
 TWO_OUTPUTS = (
     "the pins' types in KiCad: two outputs on one net drive it against each other"
 )
+HV_SELV = "IEC 62368-1 ES1 DC limit (60 V) and IPC-2221"
 
 #: Pin names that mark an I2C line. Matched whole, without regard to case.
 _I2C_NAMES = frozenset({"SDA", "SCL"})
@@ -710,9 +711,43 @@ def review_design(grounded: Grounded) -> Review:
                     PROTOTYPE,
                 )
             )
+    suggestions += _hv_spacing_check(grounded)
     # The prototype rules wait for the roles too, on a prototype.
     skipped = _NEED_ROLES + 3 * design.policy.prototype
     return Review((*faults, *suggestions), 0 if supplies else skipped)
+
+
+def _hv_spacing_check(grounded: Grounded) -> list[Remark]:
+    """Flag boards with >= 60 V nets when no IPC-2221 spacing standard is set."""
+    design = grounded.design
+    if design.board is None or design.board.spacing is not None:
+        return []
+    hv_nets: list[tuple[str, float]] = []
+    for name, net in design.nets.items():
+        peak = max(
+            (
+                abs(q.value)
+                for q in (net.voltage, net.min, net.max, net.surge_max, net.surge_min)
+                if q is not None
+            ),
+            default=0.0,
+        )
+        if peak >= 60.0:
+            hv_nets.append((name, peak))
+    if not hv_nets:
+        return []
+    listed = ", ".join(f"{name} ({v:g} V)" for name, v in hv_nets[:4])
+    return [
+        Remark(
+            "suggestion",
+            "S_HV_NO_SPACING_STANDARD",
+            hv_nets[0][0],
+            f"High-voltage net(s) {listed} reach >= 60 V, and board.spacing is "
+            "not set. Kairo would set board.spacing (for example B2 or B4) so "
+            "IPC-2221 clearances are enforced between voltage bands",
+            HV_SELV,
+        )
+    ]
 
 
 @dataclass(frozen=True, slots=True)

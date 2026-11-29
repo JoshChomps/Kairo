@@ -628,3 +628,148 @@ def test_neighbouring_pins_on_one_net_share_one_label(index: LibraryIndex) -> No
     names = [n.values()[0] for n in (*root.lists("label"), *root.lists("global_label"))]
     # VIN reaches U1.VIN, U1.EN, C1 and L1: three labels, U1's two sharing one.
     assert names.count("VIN") == 3
+
+
+def test_wired_section_boxes_order_contain_wires_and_keep_capacitors_upright(
+    index: LibraryIndex,
+) -> None:
+    base = ldo()
+    data: dict[str, Any] = {
+        "design": "wired_sections",
+        "nets": {
+            **base["nets"],
+            "FILT_IN": {"role": "signal"},
+            "FILT_OUT": {"role": "signal"},
+        },
+        "components": {
+            "J1": {"lib_id": "Device:Conn", "value": "Conn"},
+            "U1": base["components"]["U1"],
+            "C1": base["components"]["C1"],
+            "C2": base["components"]["C2"],
+            "R1": base["components"]["R1"],
+            "D1": base["components"]["D1"],
+            "R2": {"lib_id": "Device:R", "value": "1.6k"},
+            "C3": {"lib_id": "Device:C", "value": "100n"},
+        },
+        "connections": {
+            "VIN_5V": ["J1.1", "U1.VI", "C1.1"],
+            "+3V3": ["U1.VO", "C2.1", "R1.1"],
+            "LED_A": ["R1.2", "D1.A"],
+            "FILT_IN": ["J1.2", "R2.1"],
+            "FILT_OUT": ["R2.2", "C3.1"],
+            "GND": ["U1.GND", "C1.2", "C2.2", "D1.K", "C3.2"],
+        },
+        # Alphabetical order on purpose, with no placement.order given.
+        "blocks": {
+            "filter": ["R2", "C3"],
+            "indicator": ["R1", "D1"],
+            "input": ["J1"],
+            "regulator": ["U1", "C1", "C2"],
+        },
+    }
+    written = write_schematic(
+        ground(Design.model_validate(data), index), index, style="wired", newline="\n"
+    )
+    root = parse(written.text).root
+    assert not any(f.severity == "error" for f in written.findings)
+
+    # Shunt capacitors stay vertical (never rotated sideways) with GND aligned.
+    for cap in ("C1", "C2", "C3"):
+        assert written.placements[cap].rotation in (0, 180), cap
+
+    # Logical left-to-right flow inferred when placement.order was omitted.
+    title_x = {
+        node.values()[0]: float(node.first("at").values()[0])  # pyright: ignore[reportOptionalMemberAccess]
+        for node in root.lists("text")
+    }
+    assert (
+        title_x["Input"]
+        < title_x["Regulator"]
+        < title_x["Filter"]
+        < title_x["Indicator"]
+    )
+
+    boxes = [
+        (
+            float(rect.first("start").values()[0]),  # pyright: ignore[reportOptionalMemberAccess]
+            float(rect.first("start").values()[1]),  # pyright: ignore[reportOptionalMemberAccess]
+            float(rect.first("end").values()[0]),  # pyright: ignore[reportOptionalMemberAccess]
+            float(rect.first("end").values()[1]),  # pyright: ignore[reportOptionalMemberAccess]
+        )
+        for rect in root.lists("rectangle")
+    ]
+    assert len(boxes) == 4
+
+    def box_of(x: float, y: float) -> int | None:
+        for i, (left, top, right, bottom) in enumerate(boxes):
+            if left < x < right and top < y < bottom:
+                return i
+        return None
+
+    # Every drawn wire stays strictly inside one section box (no edge crossing).
+    for segment in root.lists("wire"):
+        pts = [xy.values() for xy in segment.first("pts").lists("xy")]  # pyright: ignore[reportOptionalMemberAccess]
+        (x0, y0), (x1, y1) = (
+            (float(pts[0][0]), float(pts[0][1])),
+            (
+                float(pts[1][0]),
+                float(pts[1][1]),
+            ),
+        )
+        owner0 = box_of(x0, y0)
+        owner1 = box_of(x1, y1)
+        assert owner0 is not None and owner0 == owner1, (pts, boxes)
+
+    # Cross-block signal/unsymbolled rails get labels per section box; symbolled
+    # rails (+3V3) use power symbols in each section box; wired internal nets get
+    # one label inside their section box.
+    labels = [
+        node.values()[0] for node in (*root.lists("label"), *root.lists("global_label"))
+    ]
+    assert labels.count("FILT_IN") == 2
+    assert labels.count("VIN_5V") == 2
+    assert labels.count("FILT_OUT") == 1
+    assert labels.count("LED_A") == 1
+    pwr_3v3 = [
+        sym
+        for sym in root.lists("symbol")
+        if sym.first("lib_id").values() == ["power:+3V3"]  # pyright: ignore[reportOptionalMemberAccess]
+    ]
+    assert len(pwr_3v3) >= 2
+
+
+def test_wired_gnd_power_flag_moves_off_multipin_ic_onto_passive(
+    index: LibraryIndex,
+) -> None:
+    data: dict[str, Any] = {
+        "design": "wired_gnd_flag",
+        "nets": {
+            "VCC": {"role": "power", "voltage": "3.3V"},
+            "IN_SIG": {"role": "signal"},
+            "OUT_SIG": {"role": "signal"},
+            "GND": {"role": "ground"},
+        },
+        "components": {
+            "U1": {"lib_id": "Device:GATE", "value": "GATE"},
+            "C1": {"lib_id": "Device:C", "value": "100nF"},
+            "R1": {"lib_id": "Device:R", "value": "10k"},
+            "R2": {"lib_id": "Device:R", "value": "10k"},
+        },
+        "connections": {
+            "VCC": ["U1.VCC", "C1.1"],
+            "GND": ["U1.GND", "C1.2", "R2.2"],
+            "IN_SIG": ["R1.1", "R2.1", "U1.2"],
+            "OUT_SIG": ["R1.2", "U1.4"],
+        },
+        "no_connect": ["U1.NC"],
+        "blocks": {"amplifier": ["U1", "C1", "R1", "R2"]},
+    }
+    written = write_schematic(
+        ground(Design.model_validate(data), index), index, style="wired", newline="\n"
+    )
+    assert written.findings == ()
+    assert "U1.3/flag" not in written.drawing.bodies
+    assert any(
+        key.endswith("/flag") and not key.startswith("U1.")
+        for key in written.drawing.bodies
+    )

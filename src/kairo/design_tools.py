@@ -18,8 +18,11 @@ user is consulted.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
@@ -29,20 +32,16 @@ from typing import TYPE_CHECKING, Any, cast
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
-from kairo import design_log
+from kairo import protocol
 from kairo.accuracy.report import REPORT_FILE, accuracy_report
-from kairo.build import build_project, verify_project
 from kairo.calc import CATALOGUE, Given, calculate
 from kairo.calc.options import compare_options, read_candidate, read_requirements
-from kairo.design_log import DESIGN_LOG, REVIEW_FILE, log_text
 from kairo.ir import Design, PatchError, apply_patch, design_schema, parse_patch
-from kairo.ir.models import DRAFT, PARAMETERS
+from kairo.ir.models import DRAFT, PARAMETERS, PIN_ROLES, PinRole, nested_requirement
 from kairo.ir.schema import EXAMPLE
 from kairo.ir.text import TEXT_SHAPE, ReadText, TextError, is_text, read_text
 from kairo.kicad.cli import ErcResult
 from kairo.kicad.drawn import DrawnError, design_name, read_drawn, restrict
-from kairo.kicad.drawn_edit import Project, add_part, reconnect, remove_part
-from kairo.kicad.edit import EditError, set_value
 from kairo.kicad.netlist import parse_netlist
 from kairo.kicad.project_facts import (
     FACTS_FILE,
@@ -52,8 +51,13 @@ from kairo.kicad.project_facts import (
     load_facts,
 )
 from kairo.kicad.project_writer import write_project
-from kairo.kicad.schematic_writer import WriterError, write_schematic
-from kairo.kicad.transaction import Session, TransactionError, file_change
+from kairo.kicad.schematic_writer import Style, WriterError, write_schematic
+from kairo.kicad.transaction import (
+    WRITTEN_RECORD,
+    Session,
+    TransactionError,
+    file_change,
+)
 from kairo.library import LibraryIndex
 from kairo.library.grounding import Grounded, GroundingError, ground
 from kairo.parts import Fact, Part, PartsError, PartStore, Source
@@ -63,30 +67,7 @@ from kairo.parts.catalogue import (
     CatalogueError,
     CataloguePart,
 )
-from kairo.parts.datasheet import DatasheetError, matching, read_rows
-from kairo.parts.fetch import DATASHEETS, FetchError, fetch_datasheet
 from kairo.parts.fill import Filled, Remembered, fill, fill_from_store
-from kairo.pcb.layout import LayoutError
-from kairo.pcb.make import (
-    export_fab,
-    kept_places,
-    make_board,
-    next_step,
-    save_board,
-    summarize,
-)
-from kairo.pcb.route import RoutingError
-from kairo.spice.circuit import CircuitError, Engine, netlist
-from kairo.spice.crosscheck import cross_check
-from kairo.spice.engines import ACCURATE, Simulator, commands, find_simulator
-from kairo.spice.loop import measure_loop
-from kairo.spice.montecarlo import monte_carlo
-from kairo.spice.practice import review
-from kairo.spice.registry import ModelRegistry, RegistryError
-from kairo.spice.report import charts, simulation_accuracy, table
-from kairo.spice.request import SimRequest
-from kairo.spice.simulate import simulate, sweep_source
-from kairo.spice.sweep import worst_case
 from kairo.units import QuantityError, parse_quantity
 from kairo.verify.checklist import FOR_THE_MODEL, checklist
 from kairo.verify.connectivity import RAILS, connectivity
@@ -98,7 +79,10 @@ from kairo.verify.review import review_design
 from kairo.verify.structure import check_structure
 
 if TYPE_CHECKING:
+    from kairo.kicad.drawn_edit import Project
     from kairo.server import Workspace
+    from kairo.spice.engines import Simulator
+    from kairo.spice.registry import ModelRegistry
 
 #: Units a value may leave out, as component values usually do (1k, 100n).
 _BARE_UNITS = frozenset({"", "ohm", "F", "H"})
@@ -107,6 +91,8 @@ MAX_METRICS = 60
 #: Where saved parts are kept in Kairo's cache folder when no parts
 #: folder is set.
 PARTS_FOLDER = "parts"
+#: Where persisted write sessions are kept in Kairo's cache folder.
+SESSIONS_FOLDER = "sessions"
 #: The kinds of regulator the catalogue keeps.
 TOPOLOGIES = ("ldo", "buck", "boost")
 #: The most unreadable lines one refusal of a design's text lists.
@@ -166,7 +152,7 @@ class DesignTools:
         self._catalogue_found: Catalogue | None = None
         self._filled: Filled | None = None
         self._remembered: Remembered | None = None
-        self._asked: dict[str, list[dict[str, Any]]] = {}
+        self._asked: dict[str, list[dict[str, Any]]] = _load_asked(settings.cache_dir)
 
     # Read tier
 
@@ -217,10 +203,15 @@ class DesignTools:
         catalogue = self._catalogue()
         if catalogue is None:
             raise ToolError(
-                "E_CATALOGUE_UNAVAILABLE: no parts catalogue is on this computer. "
-                "A person can get one with: python -m kairo.parts.catalogue fetch "
-                "FOLDER, then python -m kairo.parts.catalogue build "
-                f"FOLDER/cache.sqlite3 {self._workspace.settings.cache_dir / FILE_NAME}"
+                "E_CATALOGUE_UNAVAILABLE: no parts catalogue is on this computer, "
+                "so parts (action 'find') fails the same way for every part. "
+                "The design does "
+                "not need it: give each part its kind and the value the request "
+                "states, and Kairo checks it with its default margins. In the "
+                "report, tell the user a catalogue can be built with: python -m "
+                "kairo.parts.catalogue fetch FOLDER, then python -m "
+                "kairo.parts.catalogue build FOLDER/cache.sqlite3 "
+                f"{self._workspace.settings.cache_dir / FILE_NAME}"
             )
         units = {
             "resistor": "ohm",
@@ -323,6 +314,8 @@ class DesignTools:
             ToolError: ``E_DATASHEET_NO_LINK`` if no link is found; the
                 codes of `kairo.parts.fetch.fetch_datasheet`.
         """
+        from kairo.parts.fetch import DATASHEETS, FetchError, fetch_datasheet
+
         link = url
         found_by = "given"
         if link is None and part:
@@ -378,6 +371,9 @@ class DesignTools:
             ToolError: ``E_PATH_NOT_ALLOWED``; ``E_DATASHEET_READER_MISSING``
                 or ``E_DATASHEET_UNREADABLE`` from the reader.
         """
+        from kairo.parts.datasheet import DatasheetError, matching, read_rows
+        from kairo.parts.fetch import DATASHEETS
+
         path = Path(file)
         kept = self._workspace.settings.cache_dir / DATASHEETS
         if not path.is_absolute() and (kept / path).is_file():
@@ -410,6 +406,15 @@ class DesignTools:
             out["notes"].append(
                 "No table with MIN and MAX headings was found on the pages read."
             )
+        elif not found:
+            # Models searched for equations and prose, ten times in a row.
+            out["notes"].append(
+                f"None of the {len(rows)} table rows holds every word of "
+                f"{search!r}. Only rows of the limit tables are read (a "
+                "figure under MIN, TYP or MAX), never equations or text: "
+                "search one word of a row's name, such as current or "
+                "voltage, and work values out with calc."
+            )
         return out
 
     def save_part(
@@ -419,6 +424,7 @@ class DesignTools:
         document: str,
         revision: str,
         facts: dict[str, Any],
+        pin_roles: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Remember a part's datasheet figures under its part number.
 
@@ -432,23 +438,41 @@ class DesignTools:
                 ``min`` or ``max`` for a datasheet limit and left out for
                 a typical or nominal figure, and ``condition`` may give
                 the conditions.
+            pin_roles: Optional datasheet pin roles keyed by pin name or
+                number (``enable_high``, ``enable_low``, ``bootstrap``,
+                ``polarized_pos``, ``polarized_neg``).
 
         Returns:
             The part number, the figures now saved for it and the file.
 
         Raises:
-            ToolError: ``E_PART_INVALID`` if a figure is not laid out as
-                above, names no parameter of a design or has the wrong
-                unit; ``E_PART_REVIEWED`` if it would change a figure a
-                person has marked reviewed.
+            ToolError: ``E_PART_INVALID`` if a figure or pin role is invalid,
+                names no parameter of a design or has the wrong unit;
+                ``E_PART_REVIEWED`` if it would change a figure a person has
+                marked reviewed.
         """
         try:
             known = self._parts.get(mpn)
         except PartsError as exc:
             raise ToolError(f"E_PART_INVALID: {exc}") from exc
         saved = dict(known.facts) if known is not None else {}
-        if not facts:
-            raise ToolError("E_PART_INVALID: facts is empty: give at least one figure")
+        saved_roles: dict[str, PinRole] = (
+            dict(known.pin_roles) if known is not None else {}
+        )
+        if not facts and not pin_roles:
+            raise ToolError(
+                "E_PART_INVALID: facts is empty and no pin_roles were given"
+            )
+        if pin_roles is not None:
+            for pin_key, role in pin_roles.items():
+                if not str(pin_key).strip():
+                    raise ToolError("E_PART_INVALID: pin_roles key cannot be empty")
+                if role not in PIN_ROLES:
+                    raise ToolError(
+                        f"E_PART_INVALID: pin_roles[{pin_key!r}]={role!r} is not "
+                        f"one of {', '.join(PIN_ROLES)}"
+                    )
+                saved_roles[str(pin_key)] = cast("PinRole", role)
         for name, given in facts.items():
             unit = PARAMETERS.get(name, "")
             if name not in PARAMETERS or name == "mpn":
@@ -496,11 +520,12 @@ class DesignTools:
                 manufacturer=manufacturer,
                 facts=saved,
                 dc_bias=known.dc_bias if known is not None else None,
+                pin_roles=saved_roles,
             )
         except ValidationError as exc:
             raise ToolError(f"E_PART_INVALID: {exc}") from exc
         path = self._parts.put(part)
-        return {
+        out: dict[str, Any] = {
             "mpn": mpn,
             "saved": {
                 name: {
@@ -521,6 +546,9 @@ class DesignTools:
                 "that rest on one cite it as unreviewed.",
             ],
         }
+        if part.pin_roles:
+            out["pin_roles"] = dict(part.pin_roles)
+        return out
 
     def _catalogue(self) -> Catalogue | None:
         """The parts catalogue, if one is set or is in the cache folder."""
@@ -545,12 +573,13 @@ class DesignTools:
         return out
 
     def design_schema(self, part: str = "design") -> dict[str, Any]:
-        """Give the exact shape of a design, or of the operations that edit one.
+        """Give the exact shape of a design, patch, board, or simulation request.
 
         Args:
             part: ``design`` for what writing a design needs, ``patch``
-                for the operations ``edit_design`` takes, ``board`` for the
-                board ``make_board`` lays out, ``all`` for all three.
+                for the operations ``design (action 'edit')`` takes,
+                ``board`` for the board layout shape, ``simulate`` for
+                the simulation request shape.
 
         Returns:
             The JSON schemas asked for, and with a design's the parameter
@@ -559,11 +588,17 @@ class DesignTools:
         Raises:
             ToolError: ``E_SCHEMA_PART`` if ``part`` is not one of the four.
         """
-        if part not in ("design", "patch", "board", "all"):
+        if part not in ("design", "patch", "board", "simulate"):
             raise ToolError(
-                f"E_SCHEMA_PART: part is design, patch, board or all; got {part!r}"
+                f"E_SCHEMA_PART: part is design, patch, board or simulate; "
+                f"got {part!r}. A new design needs only design, the default."
             )
-        return design_schema(cast("Any", part))
+        schema = design_schema(cast("Any", part))
+        if part == "board":
+            # The order of work for a board is given here, where a board is
+            # asked for, so the instructions every session carries stay short.
+            schema["steps"] = protocol.BOARD
+        return schema
 
     def accuracy_report(self, design: dict[str, Any] | str) -> dict[str, Any]:
         """Report what is and is not established about a design.
@@ -574,6 +609,9 @@ class DesignTools:
         Returns:
             The status, what to resolve, counts, results and tolerances.
         """
+        from kairo.spice.registry import ModelRegistry, RegistryError
+        from kairo.spice.report import simulation_accuracy
+
         grounded = self._grounded(self._design(design))
         _, results = evaluate_requirements(grounded, self._parts)
         simulators, missing = self._simulators()
@@ -596,11 +634,16 @@ class DesignTools:
 
     def _models(self) -> ModelRegistry | None:
         """The models folder the server was given, if any."""
+        from kairo.spice.registry import ModelRegistry
+
         folder = self._workspace.settings.models_dir
         return ModelRegistry(folder) if folder is not None else None
 
     def _simulators(self) -> tuple[list[Simulator], list[str]]:
         """The simulators installed, and a line for each that is not."""
+        from kairo.spice.circuit import Engine
+        from kairo.spice.engines import find_simulator
+
         settings = self._workspace.settings
         simulators: list[Simulator] = []
         missing: list[str] = []
@@ -622,7 +665,8 @@ class DesignTools:
         """Run one calculation from the catalogue.
 
         Args:
-            name: The calculation's name.
+            name: The calculation's name, or ``list`` for every
+                calculation with the inputs it takes.
             inputs: Each input by name: text with its unit and, if it
                 has one, its tolerance (``10k 1%`` or ``3.3V +/-2%``),
                 or an object with ``value``, and optionally
@@ -631,14 +675,32 @@ class DesignTools:
         Returns:
             The result with its accuracy block and worst case.
         """
+        if name == "list":
+            # Every calculation with the inputs it takes, so a name and its
+            # inputs are read once rather than learned from refusals.
+            return {
+                "calculations": {
+                    known: ", ".join(
+                        f"{k} ({u or 'a number'})"
+                        for k, u in CATALOGUE[known].inputs.items()
+                    )
+                    for known in sorted(CATALOGUE)
+                },
+                "note": "Give each input as text with its unit and tolerance, "
+                "such as '10k 1%'.",
+            }
         if name not in CATALOGUE:
             raise ToolError(
                 f"E_CALC_UNKNOWN: no calculation is called {name!r}. Available: "
-                f"{', '.join(sorted(CATALOGUE))}."
+                f"{', '.join(sorted(CATALOGUE))}. calc with name 'list' gives "
+                "each one's inputs."
             )
         calculation = CATALOGUE[name]
         given: dict[str, Given] = {}
-        for key, raw in inputs.items():
+        # An input's name in another letter case is the same name: C for c.
+        folded = {k.lower(): k for k in calculation.inputs}
+        for written, raw in inputs.items():
+            key = folded.get(written.lower(), written)
             if key not in calculation.inputs:
                 takes = ", ".join(
                     f"{k} ({u or 'a number'})" for k, u in calculation.inputs.items()
@@ -851,9 +913,9 @@ class DesignTools:
                 "draft": True,
                 "connectivity": wiring,
                 "next": "give the values, voltages and requirements, then "
-                "plan_design without draft"
+                "analyze (action 'plan') without draft"
                 if wiring["settled"]
-                else "settle the wiring, then plan_design with draft again",
+                else "settle the wiring, then analyze (action 'plan') with draft again",
             }
         reached.append("L2")
         findings += check_structure(grounded)
@@ -908,6 +970,17 @@ class DesignTools:
     def _simulate(
         self, grounded: Grounded, request: dict[str, Any], nets: list[str] | None
     ) -> dict[str, Any]:
+        from kairo.spice.circuit import CircuitError, netlist
+        from kairo.spice.engines import ACCURATE, commands
+        from kairo.spice.loop import measure_loop
+        from kairo.spice.montecarlo import monte_carlo
+        from kairo.spice.practice import review
+        from kairo.spice.registry import ModelRegistry, RegistryError
+        from kairo.spice.report import charts, table
+        from kairo.spice.request import SimRequest
+        from kairo.spice.simulate import simulate, sweep_source
+        from kairo.spice.sweep import worst_case
+
         parsed = grounded.design
         try:
             asked = SimRequest.model_validate(request)
@@ -1075,6 +1148,8 @@ class DesignTools:
             and how KiCad's own SPICE netlist of the project compares
             with the design's resistors, capacitors and inductors.
         """
+        from kairo.build import verify_project
+
         path, session = self._session(folder, must_exist=True)
         design = session.designs[-1]
         cli = self._workspace.kicad()
@@ -1086,6 +1161,8 @@ class DesignTools:
 
     def _spice_cross_check(self, design: Design, path: Path) -> dict[str, Any]:
         """Compare the design's passives with KiCad's SPICE netlist of the project."""
+        from kairo.spice.crosscheck import cross_check
+
         try:
             grounded = ground(design, self._index())
             names = write_schematic(
@@ -1168,7 +1245,8 @@ class DesignTools:
                 "note": "Facts kept with the project were used, with any given "
                 "in this call laid over them",
             }
-        return laid_over(kept, given or {}), note
+        cleaned = cast("dict[str, Any]", _unquote_keys(given)) if given else {}
+        return laid_over(kept, cleaned), note
 
     def save_facts(
         self, project: str, facts: dict[str, Any], replace: bool = False
@@ -1196,7 +1274,7 @@ class DesignTools:
             kept = {} if replace else load_facts(folder)
         except FactsFileError as exc:
             raise ToolError(str(exc)) from exc
-        merged = laid_over(kept, facts)
+        merged = laid_over(kept, cast("dict[str, Any]", _unquote_keys(facts)))
         try:
             # The same reading check_schematic makes, so facts that name
             # a net or part the drawing lacks are refused before writing.
@@ -1248,6 +1326,8 @@ class DesignTools:
                 if KiCad cannot give the netlist to compare with;
                 ``E_FILE_CHANGED`` if a file changed while this ran.
         """
+        from kairo.kicad.edit import EditError, set_value
+
         root = self._workspace.schematic(project)
         folder = root.parent
         cli = self._workspace.kicad()
@@ -1356,6 +1436,9 @@ class DesignTools:
                 compare with; ``E_FILE_CHANGED`` if a file changed while
                 this ran.
         """
+        from kairo.kicad.drawn_edit import Project
+        from kairo.kicad.edit import EditError
+
         operations = json_list(operations, "operations")
         if not operations:
             raise ToolError("E_OPERATION: no operations were given")
@@ -1509,8 +1592,19 @@ class DesignTools:
         Returns:
             The summary, the files written and what to do next.
         """
+        from kairo.pcb.layout import LayoutError
+        from kairo.pcb.make import (
+            export_fab,
+            kept_places,
+            make_board,
+            next_step,
+            save_board,
+            summarize,
+        )
+        from kairo.pcb.route import RoutingError
+
         path = self._workspace.allowed(folder)
-        session = self._sessions.get(path)
+        session = self._sessions.get(path) or self._load_session(path)
         if design is not None:
             chosen = self._design(design)
         elif session is not None and session.designs:
@@ -1518,7 +1612,7 @@ class DesignTools:
         else:
             raise ToolError(
                 "E_NO_DESIGN: give the design, or build the project with "
-                "apply_design in this run first."
+                "design (action 'apply') first."
             )
         if chosen.board is None:
             raise ToolError(
@@ -1586,20 +1680,29 @@ class DesignTools:
             A drawing KiCad could not make leaves ``images`` empty and
             says why; the rest of the review is still given.
         """
+        from kairo import design_log
+        from kairo.design_log import DESIGN_LOG, REVIEW_FILE
+
         path, session = self._session(folder, must_exist=True)
         design = session.designs[-1]
         grounded = self._grounded(design)
         _, results = evaluate_requirements(grounded, self._parts)
+        wired_project = path / "wired" / f"{design.design}.kicad_pro"
+        style: Style = "wired" if wired_project.is_file() else "labels"
         try:
             # The drawing the build wrote and checked, drawn again for its
             # geometry as the build draws it; the writer gives the same
             # sheets for the same design.
             if design.sheets:
-                drawn = write_project(grounded, self._index(), models=self._models())
+                drawn = write_project(
+                    grounded, self._index(), style=style, models=self._models()
+                )
                 sheets = list(drawn.sheets.values())
             else:
                 sheets = [
-                    write_schematic(grounded, self._index(), models=self._models())
+                    write_schematic(
+                        grounded, self._index(), style=style, models=self._models()
+                    )
                 ]
         except WriterError:
             questions = [{"question": q, "by": "model"} for q in FOR_THE_MODEL]
@@ -1608,7 +1711,8 @@ class DesignTools:
         images: list[Path] = []
         drawing: str | None = None
         try:
-            rendered = self._workspace.render_schematic(str(path))
+            target = wired_project if wired_project.is_file() else path
+            rendered = self._workspace.render_schematic(str(target))
         except ToolError as exc:
             drawing = str(exc)
         else:
@@ -1636,7 +1740,8 @@ class DesignTools:
         Returns:
             The files restored or removed.
         """
-        edited = self._edits.get(self._workspace.allowed(folder))
+        path = self._workspace.allowed(folder)
+        edited = self._edits.get(path)
         if edited is not None:
             # A schematic a person drew, changed by set_value.
             try:
@@ -1645,7 +1750,33 @@ class DesignTools:
                 raise ToolError(str(exc)) from exc
             return {
                 "undone": True,
-                "files": [str(path) for path in restored],
+                "files": [str(item) for item in restored],
+                "design": None,
+            }
+        session = self._sessions.get(path) or self._load_session(path)
+        if session is not None and session.designs:
+            try:
+                restored = session.files.undo()
+            except TransactionError as exc:
+                raise ToolError(str(exc)) from exc
+            session.designs.pop()
+            session.stalled = 0
+            self._save_session(path, session)
+            return {
+                "undone": True,
+                "files": [str(item) for item in restored],
+                "design": session.designs[-1].design if session.designs else None,
+            }
+        disk = Session(path)
+        if disk.can_undo:
+            self._edits[path] = disk
+            try:
+                restored = disk.undo()
+            except TransactionError as exc:
+                raise ToolError(str(exc)) from exc
+            return {
+                "undone": True,
+                "files": [str(item) for item in restored],
                 "design": None,
             }
         _, session = self._session(folder, must_exist=True)
@@ -1655,9 +1786,10 @@ class DesignTools:
             raise ToolError(str(exc)) from exc
         session.designs.pop()
         session.stalled = 0
+        self._save_session(path, session)
         return {
             "undone": True,
-            "files": [str(path) for path in restored],
+            "files": [str(item) for item in restored],
             "design": session.designs[-1].design if session.designs else None,
         }
 
@@ -1666,6 +1798,9 @@ class DesignTools:
     def _write(
         self, path: Path, session: DesignSession, design: Design
     ) -> dict[str, Any]:
+        from kairo.build import build_project
+        from kairo.design_log import DESIGN_LOG, log_text
+
         if session.attempts >= MAX_ROUNDS:
             raise ToolError(
                 f"E_ROUND_LIMIT: {MAX_ROUNDS} write attempts have been made on "
@@ -1690,6 +1825,7 @@ class DesignTools:
             # A requirement the design cannot meet: say so with the
             # numbers, and write nothing.
             session.stalled += 1
+            self._save_session(path, session)
             return {
                 "written": False,
                 "code": "E_REQUIREMENT_UNSATISFIABLE",
@@ -1720,6 +1856,7 @@ class DesignTools:
             return self._failed(session, built.report.as_dict(), built.report.score)
         session.designs.append(design)
         session.best_score, session.stalled = 1.0, 0
+        self._save_session(path, session)
         return {
             "written": True,
             "accuracy": {
@@ -1770,7 +1907,10 @@ class DesignTools:
         ]
         seen = self._asked.setdefault(design.design, [])
         gone = [r for r in seen if r not in now]
-        seen.extend(r for r in now if r not in seen)
+        added = [r for r in now if r not in seen]
+        if added:
+            seen.extend(added)
+            _save_asked(self._workspace.settings.cache_dir, self._asked)
         return [
             f"An earlier attempt at this design had the {kind} "
             f"{json.dumps(value)}, which is gone or changed. Only the user may "
@@ -1786,6 +1926,7 @@ class DesignTools:
             session.best_score, session.stalled = score, 0
         else:
             session.stalled += 1
+        self._save_session(session.files.folder, session)
         stop = session.stalled >= STALL_ROUNDS or session.attempts >= MAX_ROUNDS
         return {
             "written": False,
@@ -1840,7 +1981,7 @@ class DesignTools:
                 f"E_DESIGN_INVALID: {problems}. A design is shaped like "
                 f"{json.dumps(EXAMPLE, separators=(',', ':'))}: nets, components "
                 "and connections are objects keyed by name, not lists. "
-                "design_schema with part 'design' gives the exact shape."
+                "library (action 'schema', part 'design') gives the exact shape."
             ) from exc
 
     def _grounded(self, design: Design) -> Grounded:
@@ -1855,17 +1996,67 @@ class DesignTools:
 
     def _session(self, folder: str, *, must_exist: bool) -> tuple[Path, DesignSession]:
         path = self._workspace.allowed(folder)
-        session = self._sessions.get(path)
+        session = self._sessions.get(path) or self._load_session(path)
         if session is None or (must_exist and not session.designs):
             if must_exist:
                 raise ToolError(
-                    f"E_NO_SESSION: {path} was not built by this server in this "
-                    "run. Kairo edits only designs it has applied; apply_design "
-                    "first."
+                    f"E_NO_SESSION: {path} was not built by this server, or its "
+                    "session is missing. Build it with design (action 'apply') first."
                 )
             session = DesignSession(Session(path))
             self._sessions[path] = session
         return path, session
+
+    def _load_session(self, path: Path) -> DesignSession | None:
+        """Load a persisted design session from Kairo's cache folder if valid."""
+        record = _session_file(self._workspace.settings.cache_dir, path)
+        try:
+            body: object = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        data = cast("dict[str, Any]", body)
+        if data.get("folder") != str(path):
+            return None
+        raw_designs = data.get("designs")
+        if not isinstance(raw_designs, list):
+            return None
+        if raw_designs and not (path.is_dir() and (path / WRITTEN_RECORD).is_file()):
+            return None
+        try:
+            designs = [
+                Design.model_validate(item) for item in cast("list[Any]", raw_designs)
+            ]
+            attempts = int(data.get("attempts", 0))
+            best_score = float(data.get("best_score", -1.0))
+            stalled = int(data.get("stalled", 0))
+        except (ValidationError, TypeError, ValueError):
+            return None
+        session = DesignSession(
+            files=Session(path),
+            designs=designs,
+            attempts=attempts,
+            best_score=best_score,
+            stalled=stalled,
+        )
+        self._sessions[path] = session
+        return session
+
+    def _save_session(self, path: Path, session: DesignSession) -> None:
+        """Persist a design session into Kairo's cache folder."""
+        record = _session_file(self._workspace.settings.cache_dir, path)
+        payload = {
+            "version": 1,
+            "folder": str(path),
+            "designs": [
+                d.model_dump(mode="json", exclude_none=True) for d in session.designs
+            ],
+            "attempts": session.attempts,
+            "best_score": session.best_score,
+            "stalled": session.stalled,
+        }
+        _write_json_atomically(record, payload)
 
 
 def _review(grounded: Grounded) -> dict[str, Any]:
@@ -1933,6 +2124,17 @@ def _problem(error: Any, written: ReadText | None = None) -> str:
             f"{where}: {loc[2]} is one of a part's params, so write it as "
             f"components.{loc[1]}.params.{loc[2]}"
         )
+    if (
+        error["type"] in ("union_tag_invalid", "union_tag_not_found")
+        and len(loc) == 2
+        and loc[0] == "requirements"
+    ):
+        flat = nested_requirement(error["input"])
+        if flat is not None:
+            return (
+                f"{where}: a requirement is one flat object with its type as "
+                f"text; write it as {json.dumps(flat, separators=(',', ':'))}"
+            )
     return f"{where}: {error['msg']}"
 
 
@@ -1978,7 +2180,7 @@ def json_object(value: dict[str, Any] | str, name: str) -> dict[str, Any]:
         ToolError: ``E_JSON_INVALID`` if the text is not JSON, saying where
             it breaks, or holds something other than an object.
     """
-    read = _quantities_as_text(_read_json(value, name))
+    read = _unquote_keys(_quantities_as_text(_read_json(value, name)))
     if not isinstance(read, dict):
         raise ToolError(
             f"E_JSON_INVALID: {name} must be an object; the text held "
@@ -2032,6 +2234,25 @@ def _read_json(value: Any, name: str) -> Any:
         ) from exc
 
 
+def _unquote_keys(value: Any) -> Any:
+    """Strip outer double quotes from dict string keys sent by tool callers."""
+    if isinstance(value, dict):
+        return {
+            (
+                key[1:-1]
+                if isinstance(key, str)
+                and len(key) >= 2
+                and key[0] == '"'
+                and key[-1] == '"'
+                else key
+            ): _unquote_keys(item)
+            for key, item in cast("dict[Any, Any]", value).items()
+        }
+    if isinstance(value, list):
+        return [_unquote_keys(item) for item in cast("list[Any]", value)]
+    return value
+
+
 def _quantities_as_text(value: Any) -> Any:
     """Each quantity written as ``{"value": 5, "unit": "V"}`` read as ``5V``.
 
@@ -2071,6 +2292,20 @@ def _plan(
 ) -> dict[str, Any]:
     failed = [r for r in results if r.status == "fail"]
     errors = sum(layer["errors"] for layer in verifier["layers"].values())
+    if not errors:
+        # A plan runs only Kairo's own layers; KiCad's run on apply. With
+        # nothing wrong so far, "passed: false" and a part score read as a
+        # failure, so the verdict is left open and says what is still to run.
+        verifier = {
+            key: value
+            for key, value in verifier.items()
+            if key not in ("score", "score_note")
+        }
+        verifier["passed"] = None
+        verifier["pending"] = (
+            "nothing wrong so far; KiCad's own checks (L0, L3, L4) run on "
+            "design (action 'apply')"
+        )
     return {
         "can_apply": not errors and not failed and preview is not None,
         **({"message": UNMEETABLE} if failed else {}),
@@ -2155,6 +2390,7 @@ def _apply_operation(
     named: dict[tuple[str, str], str],
 ) -> dict[str, Any]:
     """Apply one operation, and bring what KiCad should then report up to date."""
+    from kairo.kicad.drawn_edit import add_part, reconnect, remove_part
 
     def text(key: str, required: bool = True) -> str | None:
         value = operation.get(key)
@@ -2305,3 +2541,56 @@ def _pages(pages: list[int] | int | str | None) -> list[int] | None:
             )
         out.extend(range(int(first), int(last or first) + 1))
     return out
+
+
+def _session_file(cache_dir: Path, project_path: Path) -> Path:
+    digest = hashlib.sha256(str(project_path).encode("utf-8")).hexdigest()[:24]
+    return cache_dir / SESSIONS_FOLDER / f"{digest}.json"
+
+
+def _asked_file(cache_dir: Path) -> Path:
+    return cache_dir / SESSIONS_FOLDER / "asked.json"
+
+
+def _load_asked(cache_dir: Path) -> dict[str, list[dict[str, Any]]]:
+    try:
+        body: object = json.loads(_asked_file(cache_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    loaded: dict[str, list[dict[str, Any]]] = {}
+    for key, value in cast("dict[object, object]", body).items():
+        if isinstance(key, str) and isinstance(value, list):
+            items: list[dict[str, Any]] = [
+                cast("dict[str, Any]", item)
+                for item in cast("list[object]", value)
+                if isinstance(item, dict)
+            ]
+            loaded[key] = items
+    return loaded
+
+
+def _save_asked(cache_dir: Path, asked: dict[str, list[dict[str, Any]]]) -> None:
+    _write_json_atomically(_asked_file(cache_dir), asked)
+
+
+def _write_json_atomically(target: Path, data: Any) -> None:
+    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        temporary = Path(name)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+            os.replace(temporary, target)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+    except OSError:
+        return

@@ -228,10 +228,41 @@ impl Grazer {
         half: f64,
         reach: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if nx < 0 || ny < 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "grid dimensions cannot be negative",
+            ));
+        }
+        let Some(plane) = nx.checked_mul(ny) else {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "grid plane size overflows i64",
+            ));
+        };
+        let plane_usize = usize::try_from(plane).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("grid plane size overflows usize")
+        })?;
+        if xs.len() < nx as usize || ys.len() < ny as usize {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "coordinate arrays must cover nx and ny",
+            ));
+        }
+        if self
+            .copper
+            .iter()
+            .any(|c| c.class >= 0 && (c.class as usize) >= need_of.len())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "copper class out of range of need_of",
+            ));
+        }
         let out = PyDict::new(py);
-        let plane = nx * ny;
         for (layer, map) in maps.iter().enumerate() {
             let foe = cells(map)?;
+            if foe.len() < plane_usize {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "a foe map is smaller than nx * ny",
+                ));
+            }
             let layer = layer as i64;
             let base = layer * plane;
             for j in 1..ny - 1 {

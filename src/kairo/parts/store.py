@@ -21,6 +21,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from kairo.ir.models import PinRole
+
 
 class PartsError(ValueError):
     """A part's file cannot be used."""
@@ -137,6 +139,7 @@ class Part(_Strict):
     manufacturer: str = Field(min_length=2)
     facts: dict[str, Fact] = Field(default_factory=dict[str, Fact])
     dc_bias: BiasCurve | None = None
+    pin_roles: dict[str, PinRole] = Field(default_factory=dict[str, PinRole])
 
 
 class PartStore:

@@ -360,6 +360,13 @@ def test_a_request_that_does_not_fit_is_refused(index: LibraryIndex) -> None:
         (
             {
                 "analysis": {"kind": "op"},
+                "limits": [{"metric": "voltage", "net": "A", "min": "4V", "max": "3V"}],
+            },
+            "min is above max",
+        ),
+        (
+            {
+                "analysis": {"kind": "op"},
                 "limits": [{"metric": "peak_current", "net": "A", "max": "1A"}],
             },
             "names a part",
@@ -498,3 +505,30 @@ def test_kicads_own_spice_netlist_is_compared_with_the_designs_passives(
     ]
     # The same value written another way is not a difference.
     assert cross_check(grounded, names, text.replace("LED_A 1k", "LED_A 1000")) == []
+
+
+def test_ac_source_is_not_varied_and_zero_ohm_resistor_is_modelled(
+    index: LibraryIndex,
+) -> None:
+    from kairo.spice.circuit import varied_values
+
+    ac = build_circuit(
+        grounded_of(index),
+        SimRequest.model_validate(
+            {
+                "analysis": {"kind": "ac", "f_start": "10Hz", "f_stop": "1MHz"},
+                "stimuli": [{"net": "VIN_5V", "kind": "ac"}],
+            }
+        ),
+    )
+    assert "Vsrc_1" not in [v.element for v in varied_values(grounded_of(index), ac)]
+    moved = {e.name: e for e in scaled(ac, {"Vsrc_1": 1.1}).elements}
+    assert moved["Vsrc_1"].value == "DC 0.0 AC 1.1"
+
+    def zero_res(data: dict[str, Any]) -> None:
+        data["components"]["R1"]["value"] = "0ohm"
+
+    short_circuit = circuit_of(index, OP, zero_res)
+    assert all(u.ref != "R1" for u in short_circuit.unmodelled)
+    r1 = next(e for e in short_circuit.elements if e.name == "R_r1")
+    assert r1.value == "1e-6"

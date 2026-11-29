@@ -51,13 +51,13 @@ from kairo.parts.store import PartStore
 FACT_KEYS = ("nets", "components", "loads", "requirements", "policy")
 #: What may be stated about one part. Its symbol, footprint and value are
 #: the drawing's and are not restated.
-PART_KEYS = ("params", "source", "limits", "pin_ratings")
+PART_KEYS = ("params", "source", "limits", "pin_ratings", "pin_roles")
 #: Pin types that mark a supply connection.
 SUPPLY_TYPES = frozenset({"power_in", "power_out"})
 
 _NO_CONNECT = "+no_connect"
 _NAME = re.compile(r"[^A-Za-z0-9_-]+")
-_LIB_ID = re.compile(r"[^:\s]+:[^:\s]+")
+_LIB_ID = re.compile(r"[^:\s](?:[^:\r\n\t]*[^:\s])?:[^:\s](?:[^:\r\n\t]*[^:\s])?")
 
 
 class DrawnError(ValueError):
@@ -435,7 +435,7 @@ def _pin(number: str, name: str, kind: str) -> Pin:
     """A pin as the netlist describes it: no geometry, which only drawing needs."""
     return Pin(
         number=number,
-        name=name,
+        name=name.removesuffix(f"_{number}"),
         electrical_type=kind,
         shape="",
         unit=0,

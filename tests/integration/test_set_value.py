@@ -69,8 +69,16 @@ def test_the_tool_changes_one_line_and_kicad_confirms_it(
         out: list[Any] = []
         async with Client(build_server(settings)) as client:
             for name, arguments in (
-                ("set_value", {"project": str(board), "ref": "R34", "value": "200k"}),
-                ("undo", {"folder": str(board)}),
+                (
+                    "schematic",
+                    {
+                        "action": "set_value",
+                        "project": str(board),
+                        "ref": "R34",
+                        "value": "200k",
+                    },
+                ),
+                ("design", {"action": "undo", "folder": str(board)}),
             ):
                 result = await client.call_tool(name, arguments)
                 assert not result.is_error, (name, result.content)

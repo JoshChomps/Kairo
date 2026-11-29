@@ -314,3 +314,21 @@ def test_a_supply_budget_follows_the_current_through_the_converter(
     # 5 V * 1.5 A / (0.85 * 12 V) = 735.3 mA.
     over = budget(index, "700mA", **least)
     assert over.status == "fail" and "735.3 mA at nominal" in over.summary
+
+
+def test_an_impossible_buck_stepping_up_fails_cleanly(index: LibraryIndex) -> None:
+    def step_up(data: dict[str, Any]) -> None:
+        data["nets"]["VIN"]["voltage"] = "3.3V"
+        data["nets"]["VIN"]["tolerance"] = "5%"
+
+    results = run(index, step_up)
+    failing = (
+        "rail_voltage",
+        "max_inductor_current",
+        "max_ripple",
+        "switch_current_limit",
+    )
+    for name in failing:
+        assert results[name].status == "fail", name
+        summary = results[name].summary
+        assert "cannot step" in summary or "falls to or below" in summary

@@ -2,6 +2,7 @@
 
 from kairo.ir.models import (
     PARAMETERS,
+    PIN_ROLES,
     USER_STATED,
     Board,
     Component,
@@ -19,6 +20,7 @@ from kairo.ir.models import (
     Net,
     NetClass,
     PinRating,
+    PinRole,
     Placement,
     Policy,
     Pour,
@@ -36,6 +38,7 @@ from kairo.ir.schema import design_schema
 
 __all__ = [
     "PARAMETERS",
+    "PIN_ROLES",
     "USER_STATED",
     "Board",
     "Component",
@@ -55,6 +58,7 @@ __all__ = [
     "PatchError",
     "PatchOp",
     "PinRating",
+    "PinRole",
     "Placement",
     "Policy",
     "Pour",

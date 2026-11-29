@@ -72,7 +72,7 @@ BEND = 4
 #: charges for one.
 CROSSING = 6
 #: A power pin turned sideways from where its symbol points.
-POWER_SIDEWAYS = 6
+POWER_SIDEWAYS = 18
 #: A power pin turned right round, its symbol drawn back over its part.
 POWER_BACKWARDS = 24
 #: How strongly a part is drawn toward its block's middle, per grid step:
@@ -856,6 +856,8 @@ class _State:
     def anneal(self, rng: random.Random, moves: int) -> None:
         """Improve the arrangement by moves that are kept if they pay, or by chance."""
         n = len(self.pieces)
+        best_cost = self.total
+        best_spots = [(i, self.x[i], self.y[i], self.shape[i]) for i in range(n)]
         hot, cold = 8.0, 0.01
         cooling = (cold / hot) ** (1 / moves)
         heat = hot
@@ -889,6 +891,16 @@ class _State:
                             (j, self.x[i], self.y[i], self.shape[j]),
                         ],
                     )
+            if self.total < best_cost - 1e-9:
+                best_cost = self.total
+                best_spots = [
+                    (k, self.x[k], self.y[k], self.shape[k]) for k in range(n)
+                ]
+        if self.total > best_cost + 1e-9:
+            for k in range(n):
+                self._free(k)
+            self._put(best_spots)
+            self.recount(range(n))
 
     def compact(self, rng: random.Random, passes: int = COMPACT_PASSES) -> None:
         """Step each wired cluster toward the block's middle while no cost rises.

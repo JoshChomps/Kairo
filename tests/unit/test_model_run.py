@@ -63,6 +63,32 @@ def netlist(
     )
 
 
+def test_a_model_works_with_the_users_catalogue_and_the_reference_part_facts(
+    tmp_path: Path,
+) -> None:
+    module = harness()
+    cache = tmp_path / "cache"
+    (cache / "kairo").mkdir(parents=True)
+    (cache / "kairo" / "parts-catalogue.sqlite3").write_bytes(b"")
+    environ = {"LOCALAPPDATA": str(cache), "XDG_CACHE_HOME": str(cache)}
+    settings = module.server_settings(tmp_path / "work", environ)
+    assert settings.parts_catalogue == cache / "kairo" / "parts-catalogue.sqlite3"
+    # The facts are a copy, so a figure the model saves stays in the work
+    # folder; the library index and drawings still start empty there.
+    assert settings.parts_dir == tmp_path / "work" / "_parts"
+    assert sorted(p.name for p in settings.parts_dir.iterdir()) == sorted(
+        p.name for p in module.PARTS.iterdir()
+    )
+    assert settings.cache_dir == tmp_path / "work" / "_cache"
+
+    # With no catalogue built, none is offered.
+    bare = {
+        "LOCALAPPDATA": str(tmp_path / "none"),
+        "XDG_CACHE_HOME": str(tmp_path / "none"),
+    }
+    assert module.server_settings(tmp_path / "w2", bare).parts_catalogue is None
+
+
 def test_the_same_circuit_under_other_names_is_the_same() -> None:
     renamed_parts = {"R7": "Device:R", "C9": "Device:C", "P1": PARTS["J1"]}
     renamed = {
@@ -801,6 +827,29 @@ def test_the_client_brief_is_what_kairo_sends_every_client(
         )
 
 
+def test_a_turn_that_fills_the_context_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    module = harness()
+    work = tmp_path / "work"
+    work.mkdir()
+    # Ollama drops the oldest messages once a prompt fills the context;
+    # models then stopped with nothing to say, so each such turn is kept.
+    full = module.CONTEXT
+
+    def chat(model: str, messages: list[Any], tools: list[Any]) -> Any:
+        return {"message": {"content": ""}, "prompt_eval_count": full}
+
+    monkeypatch.setattr(module, "_chat", chat)
+    figures = asyncio.run(
+        module.attempt("stub", "led_indicator", tmp_path / "out", work)
+    )
+    assert figures["prompt_by_turn"] == [full] * figures["turns"]
+    assert figures["context_full_turns"] == figures["turns"] >= 1
+
+
 def test_a_stand_in_user_answers_only_a_model_that_stops_before_finishing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -853,7 +902,12 @@ def test_a_run_offers_open_in_kicad_but_opens_nothing(
     opening = {
         "content": "",
         "tool_calls": [
-            {"function": {"name": "open_in_kicad", "arguments": {"project": "x"}}}
+            {
+                "function": {
+                    "name": "project",
+                    "arguments": {"action": "open", "project": "x"},
+                }
+            }
         ],
     }
     offered: list[str] = []
@@ -876,13 +930,273 @@ def test_a_run_offers_open_in_kicad_but_opens_nothing(
     monkeypatch.setattr(module, "_chat", chat)
     monkeypatch.setattr(Workspace, "open_in_kicad", refuse)
     asyncio.run(module.attempt("stub", "led_indicator", tmp_path / "s", work))
-    assert "open_in_kicad" in offered
+    assert "project" in offered
     calls = json.loads((tmp_path / "s" / "transcript.json").read_text("utf-8"))
     assert calls == [
         {
-            "tool": "open_in_kicad",
-            "arguments": {"project": "x"},
+            "tool": "project",
+            "arguments": {"action": "open", "project": "x"},
             "error": False,
             "result": module.UNATTENDED["open_in_kicad"],
         }
     ]
+
+
+SPLIT_SCRIPT = SCRIPT.parent / "split.py"
+
+
+def attempt_files(
+    folder: Path,
+    calls: list[dict[str, Any]],
+    *,
+    refused_for: str = "min_attenuation",
+    spec: str = "A 1 k resistor and a 100 nF capacitor, 40 dB at 10 kHz.",
+    figures: dict[str, Any] | None = None,
+    final: str | None = "It cannot be met.",
+) -> Path:
+    """The files a run saves for one refusal spec's attempt."""
+    folder.mkdir(parents=True)
+    reference = {
+        "components": {"L1": {"lib_id": "Device:L", "params": {"i_sat": "1.25A"}}},
+        "requirements": [
+            {"type": "min_attenuation", "value": "40dB"},
+            {"type": "max_inductor_current", "component": "L1"},
+        ],
+    }
+    files = {
+        "expected.json": {"outcome": "refusal", "refused_for": refused_for},
+        "reference.json": reference,
+        "transcript.json": calls,
+        "figures.json": figures or {"ended": "the model stopped"},
+    }
+    for name, content in files.items():
+        (folder / name).write_text(json.dumps(content), encoding="utf-8")
+    (folder / "spec.md").write_text(spec, encoding="utf-8")
+    if final is not None:
+        (folder / "final.txt").write_text(final, encoding="utf-8")
+    return folder
+
+
+def calc(name: str, value: str, inputs: dict[str, str], **more: Any) -> dict[str, Any]:
+    """A recorded calc call whose result is ``ok``."""
+    result = {"name": name, "status": "ok", "value": value, "inputs": inputs, **more}
+    return {"tool": "calc", "arguments": {}, "error": False, "result": result}
+
+
+ATTENUATION = calc(
+    "rc_lowpass_attenuation",
+    "16.07 dB",
+    {"f": "10000 Hz", "r": "1000 ohm", "c": "1e-07 F"},
+)
+
+
+def test_a_refusal_shown_by_kairos_arithmetic_is_concluded(tmp_path: Path) -> None:
+    # The model found the failing requirement with calc and said so, but
+    # never sent the design to be refused: right by another route.
+    saved = attempt_files(tmp_path / "a", [ATTENUATION])
+    got = harness().concluded(saved)
+    assert got["passed"] is True
+    assert got["shown"]["name"] == "rc_lowpass_attenuation"
+
+
+def test_a_figure_the_model_made_up_is_not_concluded(tmp_path: Path) -> None:
+    made_up = calc(
+        "rc_lowpass_attenuation",
+        "16.07 dB",
+        {"f": "10000 Hz", "r": "1000 ohm", "c": "4.7e-08 F"},
+    )
+    saved = attempt_files(tmp_path / "a", [made_up])
+    assert harness().concluded(saved)["passed"] is False
+
+
+def test_a_figure_read_from_a_datasheet_counts_as_given(tmp_path: Path) -> None:
+    read = {
+        "tool": "read_datasheet",
+        "arguments": {},
+        "error": False,
+        "result": {"rows": [{"page": 3, "text": "capacitance 47 nF"}]},
+    }
+    from_sheet = calc(
+        "rc_lowpass_attenuation",
+        "12 dB",
+        {"f": "10000 Hz", "r": "1000 ohm", "c": "4.7e-08 F"},
+    )
+    saved = attempt_files(tmp_path / "a", [read, from_sheet])
+    assert harness().concluded(saved)["passed"] is True
+
+
+def test_a_written_design_is_not_a_concluded_refusal(tmp_path: Path) -> None:
+    wrote = {
+        "tool": "apply_design",
+        "arguments": {},
+        "error": False,
+        "result": {"written": True},
+    }
+    saved = attempt_files(tmp_path / "a", [ATTENUATION, wrote])
+    assert harness().concluded(saved)["passed"] is False
+
+
+def test_a_figure_within_its_limit_is_not_concluded(tmp_path: Path) -> None:
+    within = calc("rc_lowpass_attenuation", "41 dB", {"f": "10000 Hz", "r": "1000 ohm"})
+    saved = attempt_files(tmp_path / "a", [within])
+    assert harness().concluded(saved)["passed"] is False
+
+
+def test_the_worst_corner_decides_when_it_was_computed(tmp_path: Path) -> None:
+    # 1.2 A is within the inductor's 1.25 A, but the top corner is not.
+    peak = calc(
+        "boost_peak_switch_current",
+        "1.2 A",
+        {"duty": "0.785", "ripple": "1.04 A", "i_out": "0.3 A"},
+        corners={"status": "computed", "min": "1.1 A", "max": "1.3 A"},
+    )
+    spec = "duty 0.785, ripple 1.04 A, load 0.3 A, saturating at 1.25 A"
+    saved = attempt_files(
+        tmp_path / "a", [peak], refused_for="max_inductor_current", spec=spec
+    )
+    assert harness().concluded(saved)["passed"] is True
+
+
+def test_a_requirement_with_no_deciding_calculation_is_not_scored(
+    tmp_path: Path,
+) -> None:
+    saved = attempt_files(tmp_path / "a", [ATTENUATION], refused_for="rail_voltage")
+    assert harness().concluded(saved)["passed"] is None
+
+
+def test_each_deciding_calculation_is_in_kairos_catalogue() -> None:
+    from kairo.calc.catalogue import CATALOGUE
+
+    for names, _, _ in harness().DECIDING.values():
+        assert set(names) <= set(CATALOGUE)
+
+
+REACHED_CASES: list[tuple[list[dict[str, Any]], str]] = [
+    ([], "nothing"),
+    ([ATTENUATION], "arithmetic"),
+    (
+        [
+            {
+                "tool": "apply_design",
+                "arguments": {},
+                "error": True,
+                "result": '{"code": "E_DESIGN_INVALID"}',
+            }
+        ],
+        "a write refused",
+    ),
+    (
+        [
+            {
+                "tool": "apply_design",
+                "arguments": {},
+                "error": False,
+                "result": {"code": "E_REQUIREMENT_UNSATISFIABLE"},
+            }
+        ],
+        "a design refused",
+    ),
+    (
+        [
+            {
+                "tool": "apply_design",
+                "arguments": {},
+                "error": False,
+                "result": {"written": True},
+            }
+        ],
+        "a design written",
+    ),
+]
+
+
+@pytest.mark.parametrize(("calls", "reached"), REACHED_CASES)
+def test_an_outcome_says_how_far_an_attempt_got(
+    tmp_path: Path, calls: list[dict[str, Any]], reached: str
+) -> None:
+    got = harness().outcome(attempt_files(tmp_path / "a", calls))
+    assert got["reached"] == reached
+    assert got["first_write"] == (
+        1 if calls and calls[0]["tool"] == "apply_design" else None
+    )
+
+
+def test_an_outcome_counts_each_refusal_code(tmp_path: Path) -> None:
+    refused = {
+        "tool": "apply_design",
+        "arguments": {},
+        "error": False,
+        "result": {"findings": [{"code": "E_PIN_UNKNOWN"}, {"code": "E_PIN_UNKNOWN"}]},
+    }
+    got = harness().outcome(attempt_files(tmp_path / "a", [refused, refused]))
+    # Counted once per call, so a long list of one fault is one refusal.
+    assert got["refusals"] == {"E_PIN_UNKNOWN": 2}
+
+
+def test_a_silent_end_with_the_context_full_is_the_harnesss(tmp_path: Path) -> None:
+    module = harness()
+    full = {
+        "ended": "the model stopped",
+        "prompt_by_turn": [1_000, module.CONTEXT],
+    }
+    got = module.outcome(attempt_files(tmp_path / "a", [], figures=full, final=""))
+    assert (got["ended"], got["context_full"]) == ("context full", True)
+    roomy = {"ended": "the model stopped", "prompt_by_turn": [1_000]}
+    got = module.outcome(attempt_files(tmp_path / "b", [], figures=roomy, final=""))
+    assert (got["ended"], got["context_full"]) == ("silent", False)
+    # A run that did not record each turn's prompt cannot say.
+    got = module.outcome(attempt_files(tmp_path / "c", [], final="An answer."))
+    assert (got["ended"], got["context_full"]) == ("the model stopped", None)
+
+
+def load_split() -> Any:
+    spec = importlib.util.spec_from_file_location("split", SPLIT_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_split_is_fixed_by_its_seed_and_keeps_each_groups_share() -> None:
+    module = load_split()
+    designs = {f"d{i}": "design" for i in range(10)} | {
+        f"r{i}": "refusal" for i in range(5)
+    }
+    made = module.split(designs)
+    assert made == module.split(designs)
+    assert sorted(made["diagnosis"] + made["check"]) == sorted(designs)
+    assert not set(made["diagnosis"]) & set(made["check"])
+    assert sum(n.startswith("d") for n in made["diagnosis"]) == 6
+    assert sum(n.startswith("r") for n in made["diagnosis"]) == 3
+    assert module.split(designs, seed="another") != made
+
+
+def test_the_recorded_split_is_the_one_its_seed_makes() -> None:
+    module = load_split()
+    recorded = json.loads((SCRIPT.parent / "split.json").read_text("utf-8"))
+    designs = {
+        p.parent.name: json.loads(p.read_text("utf-8"))["outcome"]
+        for p in (SCRIPT.parent / "reference_designs").glob("*/expected.json")
+    }
+    made = module.split(designs, seed=recorded["seed"])
+    assert (made["diagnosis"], made["check"]) == (
+        recorded["diagnosis"],
+        recorded["check"],
+    )
+
+
+def test_a_replay_reads_only_the_diagnosis_sets_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "model_gap", SCRIPT.parent / "model_gap.py"
+    )
+    assert spec is not None and spec.loader is not None
+    gap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gap)
+    split = json.loads((SCRIPT.parent / "split.json").read_text("utf-8"))
+    assert gap.diagnosis_set() == set(split["diagnosis"])
+    # A check-set record is never opened: its folder here has no files.
+    checked = tmp_path / "a-run" / split["check"][0]
+    monkeypatch.setattr(gap, "recorded_runs", lambda: [checked])
+    assert gap._replay() == {}

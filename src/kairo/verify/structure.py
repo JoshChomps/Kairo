@@ -15,13 +15,24 @@ from dataclasses import dataclass
 
 from kairo.ir import split_pin
 from kairo.library.grounding import Grounded
+from kairo.library.kinds import DIODES, PASSIVES
 from kairo.library.reader import Pin
 from kairo.library.resolve import PinError, pin_label, resolve_pin
+from kairo.units import QuantityError, parse_quantity
 from kairo.verify.connectivity import RAILS, rail_alone
 from kairo.verify.findings import Finding, Where
 
 #: Pin types that drive a net hard; two of them on one net fight.
 DRIVERS = frozenset({"output", "power_out"})
+#: Polarized capacitor symbols whose KiCad pin 1 is positive and pin 2 is negative.
+_POLARIZED_CAPACITORS = frozenset(
+    {
+        "Device:C_Polarized",
+        "Device:C_Polarized_Small",
+        "Device:C_Polarized_US",
+        "Device:C_Polarized_Small_US",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +66,7 @@ def check_structure(
     """
     rules = rules or StructureRules()
     design = grounded.design
-    findings: list[Finding] = []
+    findings: list[Finding] = list(grounded.read_as)
     on_net = {(pin.ref, pin.pin.number): pin.net for pin in grounded.pins}
     open_by_design = _no_connects(grounded, findings)
 
@@ -113,6 +124,25 @@ def check_structure(
                 )
             )
         drivers = [p for p in pins if p.pin.electrical_type in DRIVERS]
+        if role == "ground":
+            for p in drivers:
+                if p.pin.electrical_type != "power_out" or design.components[
+                    p.ref
+                ].lib_id.startswith("power:"):
+                    continue
+                name = pin_label(p.pin)
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_OUTPUT_SHORTED_TO_GROUND",
+                        "error",
+                        f"{p.ref} pin {name} ({p.pin.electrical_type}) is "
+                        f"shorted directly to ground net {net}",
+                        Where(p.ref, name, net),
+                        f"connect {p.ref}.{name} to its signal or output rail, "
+                        f"not {net}",
+                    )
+                )
         if len(drivers) > 1:
             names = ", ".join(f"{p.ref} pin {pin_label(p.pin)}" for p in drivers)
             first = drivers[0]
@@ -142,8 +172,307 @@ def check_structure(
                         )
                     )
 
+    findings += _rail_shorts(grounded)
+    findings += _reversed_capacitors(grounded)
+    findings += _reversed_diodes(grounded)
+    findings += _check_pin_roles(grounded)
     if rules.decoupling:
         findings += _decoupling(grounded, rules)
+    return findings
+
+
+def _rail_shorts(grounded: Grounded) -> list[Finding]:
+    """A zero-ohm resistor or forward-biased diode straight from supply to ground."""
+    design = grounded.design
+    grounds = {name for name, net in design.nets.items() if net.role == "ground"}
+    rails = {
+        name: net.voltage.value
+        for name, net in design.nets.items()
+        if net.role == "power" and net.voltage is not None and net.voltage.value != 0
+    }
+    by_part: dict[str, dict[str, str]] = {}
+    nets_of: dict[str, list[str]] = {}
+    for pin in grounded.pins:
+        by_part.setdefault(pin.ref, {})[pin.pin.name] = pin.net
+        nets_of.setdefault(pin.ref, []).append(pin.net)
+    findings: list[Finding] = []
+    for ref, part in design.components.items():
+        nets = nets_of.get(ref, [])
+        if len(nets) != 2:
+            continue
+        first, second = nets
+        if not ({first, second} & grounds and {first, second} & set(rails)):
+            continue
+        rail = first if first in rails else second
+        gnd = second if first in rails else first
+        if PASSIVES.get(part.lib_id, ("", ""))[0] == "R":
+            try:
+                ohms = parse_quantity(part.value or "", "ohm", bare=True)
+            except QuantityError:
+                ohms = None
+            if ohms is not None and ohms.value == 0:
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_RAIL_SHORTED_TO_GROUND",
+                        "error",
+                        f"{ref} ({part.value}) shorts {rail} directly to {gnd}",
+                        Where(ref, net=rail),
+                        f"give {ref} a non-zero resistance or remove the short",
+                    )
+                )
+        elif part.lib_id in DIODES and "LED" not in part.lib_id:
+            sides = by_part.get(ref, {})
+            if sides.keys() != {"A", "K"}:
+                continue
+            v = rails[rail]
+            if (v > 0 and sides["A"] == rail and sides["K"] == gnd) or (
+                v < 0 and sides["K"] == rail and sides["A"] == gnd
+            ):
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_RAIL_SHORTED_TO_GROUND",
+                        "error",
+                        f"{ref} is forward-biased directly across {rail} and "
+                        f"{gnd}, shorting the supply",
+                        Where(ref, "A", rail),
+                        f"reverse {ref} if it is a clamp, or put a current-"
+                        "limiting resistance in series",
+                    )
+                )
+    return findings
+
+
+def _resolve_role_pin(grounded: Grounded, ref: str, key: str) -> Pin | None:
+    """Resolve a pin key from ``pin_roles`` against the part's symbol."""
+    symbol = grounded.symbols[ref]
+    unit = grounded.design.components[ref].unit
+    try:
+        pins = resolve_pin(symbol, ref, key, unit=unit)
+    except PinError:
+        return next(
+            (p for p in symbol.pins if key in (p.name, p.number)),
+            None,
+        )
+    return pins[0] if len(pins) == 1 else None
+
+
+def _reversed_capacitors(grounded: Grounded) -> list[Finding]:
+    """A polarized capacitor wired backwards across nets of known voltage."""
+    design = grounded.design
+    net_volts = {name: 0.0 for name, net in design.nets.items() if net.role == "ground"}
+    for name, net in design.nets.items():
+        if net.role == "power" and net.voltage is not None:
+            net_volts[name] = net.voltage.value
+    by_num: dict[str, dict[str, tuple[str, str]]] = {}
+    for pin in grounded.pins:
+        by_num.setdefault(pin.ref, {})[pin.pin.number] = (
+            pin.net,
+            pin_label(pin.pin),
+        )
+    findings: list[Finding] = []
+    for ref, part in design.components.items():
+        pos_keys = [k for k, r in part.pin_roles.items() if r == "polarized_pos"]
+        neg_keys = [k for k, r in part.pin_roles.items() if r == "polarized_neg"]
+        if len(pos_keys) == 1 and len(neg_keys) == 1:
+            pos_pin = _resolve_role_pin(grounded, ref, pos_keys[0])
+            neg_pin = _resolve_role_pin(grounded, ref, neg_keys[0])
+            if pos_pin is None or neg_pin is None:
+                continue
+            pos_num, neg_num = pos_pin.number, neg_pin.number
+        elif part.lib_id in _POLARIZED_CAPACITORS:
+            pos_num, neg_num = "1", "2"
+        else:
+            continue
+        pins = by_num.get(ref, {})
+        if pos_num not in pins or neg_num not in pins:
+            continue
+        pos_net, pos_label = pins[pos_num]
+        neg_net, neg_label = pins[neg_num]
+        if pos_net not in net_volts or neg_net not in net_volts:
+            continue
+        if net_volts[neg_net] > net_volts[pos_net]:
+            findings.append(
+                Finding(
+                    "L2",
+                    "E_CAPACITOR_REVERSED",
+                    "error",
+                    f"{ref} is reverse-polarized: negative pin {neg_label} is on "
+                    f"{neg_net} ({net_volts[neg_net]:g} V) and positive pin "
+                    f"{pos_label} is on {pos_net} ({net_volts[pos_net]:g} V)",
+                    Where(ref, neg_label, neg_net),
+                    f"swap {ref}'s pins: pin {pos_label} on {neg_net}, pin "
+                    f"{neg_label} on {pos_net}",
+                )
+            )
+    return findings
+
+
+def _check_pin_roles(grounded: Grounded) -> list[Finding]:
+    """Check datasheet-stated control and bootstrap pin roles."""
+    design = grounded.design
+    on_net = {(pin.ref, pin.pin.number): pin.net for pin in grounded.pins}
+    by_net: dict[str, list[str]] = {}
+    for pin in grounded.pins:
+        by_net.setdefault(pin.net, []).append(pin.ref)
+    cap_refs = {
+        ref
+        for ref, part in design.components.items()
+        if PASSIVES.get(part.lib_id, ("", ""))[0] == "C"
+        or part.lib_id in _POLARIZED_CAPACITORS
+        or "polarized_pos" in part.pin_roles.values()
+        or "polarized_neg" in part.pin_roles.values()
+    }
+    findings: list[Finding] = []
+    for ref, part in design.components.items():
+        for pin_key, role in part.pin_roles.items():
+            if role not in ("enable_high", "enable_low", "bootstrap"):
+                continue
+            pin = _resolve_role_pin(grounded, ref, pin_key)
+            if pin is None:
+                continue
+            name = pin_label(pin)
+            net = on_net.get((ref, pin.number))
+            if net is None:
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_PIN_ROLE_VIOLATION",
+                        "error",
+                        f"{ref} pin {name} ({role}) is left unconnected",
+                        Where(ref, name),
+                        f"wire {ref}.{name} according to its datasheet role ({role})",
+                    )
+                )
+                continue
+            net_obj = design.nets[net]
+            if role == "enable_high" and net_obj.role == "ground":
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_PIN_ROLE_VIOLATION",
+                        "error",
+                        f"{ref} pin {name} (enable_high) is tied to ground {net}, "
+                        "keeping the part disabled",
+                        Where(ref, name, net),
+                        f"tie {ref}.{name} to a supply or pull-up per its datasheet",
+                    )
+                )
+            elif (
+                role == "enable_low"
+                and net_obj.role == "power"
+                and net_obj.voltage is not None
+                and net_obj.voltage.value > 0
+            ):
+                findings.append(
+                    Finding(
+                        "L2",
+                        "E_PIN_ROLE_VIOLATION",
+                        "error",
+                        f"{ref} pin {name} (enable_low) is tied to positive rail "
+                        f"{net} ({net_obj.voltage.value:g} V), "
+                        "keeping the part disabled",
+                        Where(ref, name, net),
+                        f"tie {ref}.{name} low or to a pull-down per its datasheet",
+                    )
+                )
+            elif role == "bootstrap":
+                if net_obj.role in ("ground", "power"):
+                    findings.append(
+                        Finding(
+                            "L2",
+                            "E_PIN_ROLE_VIOLATION",
+                            "error",
+                            f"{ref} pin {name} (bootstrap) is tied directly to "
+                            f"{net_obj.role} net {net} instead of a capacitor",
+                            Where(ref, name, net),
+                            f"connect {ref}.{name} via a bootstrap capacitor "
+                            "to the switch node",
+                        )
+                    )
+                elif not any(other in cap_refs for other in by_net.get(net, [])):
+                    findings.append(
+                        Finding(
+                            "L2",
+                            "E_PIN_ROLE_VIOLATION",
+                            "error",
+                            f"{ref} pin {name} (bootstrap) on net {net} has no "
+                            "bootstrap capacitor connected",
+                            Where(ref, name, net),
+                            f"connect a bootstrap capacitor between {net} "
+                            "and the switch node",
+                        )
+                    )
+    return findings
+
+
+def _reversed_diodes(grounded: Grounded) -> list[Finding]:
+    """An LED in a series string from a supply to ground, facing against it.
+
+    Only the one shape whose current has a single path is judged: the LED
+    and one resistor share a net with nothing else on it, and their other
+    pins are on a positive supply and on ground. Current then flows from
+    the supply to ground (Kirchhoff's current law leaves it no other
+    way), so the anode must be on the supply's side. A plain diode is left
+    alone, since one facing against its rail is often meant (a clamp, a
+    reverse-polarity guard); a part is taken as an LED by its symbol or by
+    a stated forward voltage, which only a part meant to conduct states.
+    """
+    design = grounded.design
+    sides: dict[str, dict[str, str]] = {}
+    nets_of: dict[str, list[str]] = {}
+    on_net: dict[str, list[str]] = {}
+    for pin in grounded.pins:
+        sides.setdefault(pin.ref, {})[pin.pin.name] = pin.net
+        nets_of.setdefault(pin.ref, []).append(pin.net)
+        on_net.setdefault(pin.net, []).append(pin.ref)
+    grounds = {name for name, net in design.nets.items() if net.role == "ground"}
+    supplies = {
+        name
+        for name, net in design.nets.items()
+        if net.role == "power"
+        and not (net.voltage is not None and net.voltage.value < 0)
+        and not (net.max is not None and net.max.value <= 0)
+    }
+    findings: list[Finding] = []
+    for ref, side in sides.items():
+        part = design.components[ref]
+        if side.keys() != {"A", "K"} or len(nets_of[ref]) != 2:
+            continue
+        if "LED" not in part.lib_id and part.quantity("v_f") is None:
+            continue
+        anode, cathode = side["A"], side["K"]
+        for between, end in ((anode, cathode), (cathode, anode)):
+            if between in supplies | grounds or len(on_net[between]) != 2:
+                continue
+            resistor = next(r for r in on_net[between] if r != ref)
+            if PASSIVES.get(design.components[resistor].lib_id, ("", ""))[0] != "R":
+                continue
+            far = [n for n in nets_of[resistor] if n != between]
+            if len(nets_of[resistor]) != 2 or len(far) != 1:
+                continue
+            ends = {end, far[0]}
+            if len(ends & supplies) != 1 or len(ends & grounds) != 1:
+                continue
+            rail = next(iter(ends & supplies))
+            # Facing with the current, the pin on an end net is the anode
+            # at the supply or the cathode at ground.
+            if (end == rail) == (end == anode):
+                continue
+            findings.append(
+                Finding(
+                    "L2",
+                    "E_DIODE_REVERSED",
+                    "error",
+                    f"{ref} is the wrong way round: its anode is on {anode} and "
+                    f"its cathode on {cathode}, so no current can flow from "
+                    f"{rail} through {resistor} and {ref} to ground, and it "
+                    "never lights",
+                    Where(ref, "A", anode),
+                    f"swap {ref}'s pins: A on {cathode}, K on {anode}",
+                )
+            )
     return findings
 
 
@@ -196,7 +525,7 @@ def _no_connects(grounded: Grounded, findings: list[Finding]) -> set[tuple[str, 
                     "error",
                     str(exc).split(": ", 1)[1],
                     Where(ref, name),
-                    "use get_symbol_pins for the exact pin names",
+                    "use library (action 'symbol_pins') for the exact pin names",
                 )
             )
             continue

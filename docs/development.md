@@ -12,6 +12,7 @@ uv run ruff format --check
 uv run pyright
 uv run sphinx-build -W docs docs/_build/html
 cargo fmt --check && cargo clippy --release -- -D warnings   # in rust/kairo_fast
+cargo fmt --check && cargo clippy --release -- -D warnings && cargo test   # in rust/kairo_shim
 ```
 
 CI runs the same commands on Ubuntu and Windows.

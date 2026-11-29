@@ -5,8 +5,9 @@ on a packed board those spots land on pads, on a neighbour's outline and
 on each other (about 300 of KiCad's silkscreen findings on the BMS). A
 designer moves each one to a clear spot beside its part, or leaves it off
 the silkscreen where there is none. This does the same, greedily, the
-largest parts first: the part's centre where its body has no pads, then
-above, below, left and right of its courtyard, at the full text size and
+largest parts first: above, below, left and right of its courtyard
+(nudged inward within the part's span near a board edge), falling back
+to the body's centre only as a last resort, at the full text size and
 then a smaller one; a label that fits nowhere moves to the fabrication
 layer, where the assembly drawing still shows it.
 
@@ -94,7 +95,7 @@ def labels(
         pads = [box for _, box, _ in placed_pads(outlines[ref], x, y, turn)]
         found = None
         for size in SIZES:
-            for spot in _spots(ref, body, size, pads):
+            for spot in _spots(ref, body, size, pads, inner):
                 box = _box(spot, ref, size)
                 if _within(box, inner) and not any(_hits(box, t) for t in taken):
                     found = Label(spot[0], spot[1], spot[2], size)
@@ -117,26 +118,41 @@ def local(label: Label, x: float, y: float, turn: float) -> tuple[float, float]:
     return rotate(label.x - x, label.y - y, -turn)
 
 
+def _nudge(c: float, lo: float, hi: float, span_lo: float, span_hi: float) -> float:
+    """Pull a label centre into [lo, hi] when that stays within the part's span."""
+    if lo > hi:
+        return c
+    clamped = min(max(c, lo), hi)
+    return clamped if span_lo <= clamped <= span_hi else c
+
+
 def _spots(
-    ref: str, body: Rect, size: float, pads: Sequence[Rect]
+    ref: str, body: Rect, size: float, pads: Sequence[Rect], inner: Rect
 ) -> list[tuple[float, float, float]]:
-    """The places tried for a label, best first: centre, above, below, left, right."""
+    """The places tried for a label, outside first and body centre last."""
     left, top, right, bottom = body
     cx, cy = (left + right) / 2, (top + bottom) / 2
     w, h = len(ref) * size * CHAR_WIDTH, size * LINE_HEIGHT
+    cx_h = _nudge(cx, inner[0] + w / 2, inner[2] - w / 2, left, right)
+    cy_v = _nudge(cy, inner[1] + w / 2, inner[3] - w / 2, top, bottom)
+    cy_h = _nudge(cy, inner[1] + h / 2, inner[3] - h / 2, top, bottom)
     out: list[tuple[float, float, float]] = []
-    # Over the part's body, where it is wide enough and has no pad there.
+    for pad_off in (OFFSET, OFFSET + 0.4):
+        vgap = pad_off + h / 2
+        hgap = pad_off + w / 2
+        out += [
+            (cx_h, top - vgap, 0.0),
+            (cx_h, bottom + vgap, 0.0),
+            (left - vgap, cy_v, 90.0),
+            (right + vgap, cy_v, 90.0),
+            (left - hgap, cy_h, 0.0),
+            (right + hgap, cy_h, 0.0),
+        ]
+    # Over the part's body only as a last resort when no outside spot fits.
     if right - left >= w + 2 * MARGIN and bottom - top >= h + 2 * MARGIN:
         centre = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
         if not any(_hits(_grow(centre, MARGIN), p) for p in pads):
             out.append((cx, cy, 0.0))
-    gap = OFFSET + h / 2
-    out += [
-        (cx, top - gap, 0.0),
-        (cx, bottom + gap, 0.0),
-        (left - OFFSET - h / 2, cy, 90.0),
-        (right + OFFSET + h / 2, cy, 90.0),
-    ]
     return out
 
 

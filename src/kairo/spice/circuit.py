@@ -654,7 +654,11 @@ def _passive(
             )
         except QuantityError:
             quantity = None
-    if quantity is None or quantity.value <= 0:
+    if (
+        quantity is None
+        or quantity.value < 0
+        or (letter != "R" and quantity.value == 0)
+    ):
         return Unmodelled(
             ref,
             f"{ref}'s value {part.value!r} is not a value in {unit}",
@@ -662,6 +666,14 @@ def _passive(
         )
     first, second = (inner[(ref, pin.pin.number)] for pin in connected)
     value = quantity.value
+    if letter == "R" and value == 0:
+        # Model a 0 ohm jumper/link as 1 uohm so DC shorts still carry real
+        # current instead of becoming open circuits, while avoiding 0-ohm
+        # singular branches.
+        return (
+            [Element(f"R_{_slug(ref)}", (first, second), "1e-6")],
+            ModelNote(ref, "primitive", "kairo", "a 0 ohm link modelled as 1 uohm"),
+        )
     fidelity, note = "primitive", f"an ideal {value:g} {unit}"
     elements: list[Element] = []
     if letter == "C":
@@ -1058,7 +1070,14 @@ def varied_values(
                     f"Give the tolerance of {ref}'s forward voltage (v_f_tolerance)",
                 )
             )
+    by_name = {element.name: element for element in circuit.elements}
     for net, source in circuit.sources.items():
+        element = by_name.get(source)
+        # Unit AC sweep excitation is linearized around DC=0 and measures gain.
+        if element is not None and (
+            element.value.startswith("AC ") or " AC " in element.value
+        ):
+            continue
         stated = net_spread(design, net)
         out.append(
             Varied(
@@ -1097,7 +1116,15 @@ def scaled(circuit: Circuit, factors: dict[str, float]) -> Circuit:
             continue
         value = element.value
         try:
-            if value.startswith("DC "):
+            tokens = value.split()
+            if len(tokens) == 4 and tokens[0] == "DC" and tokens[2] == "AC":
+                changed = (
+                    f"DC {_number(float(tokens[1]) * factor)} "
+                    f"AC {_number(float(tokens[3]) * factor)}"
+                )
+            elif value.startswith("AC "):
+                changed = f"AC {_number(float(value[3:]) * factor)}"
+            elif value.startswith("DC "):
                 changed = f"DC {_number(float(value[3:]) * factor)}"
             elif value.startswith(("PULSE(", "SIN(")):
                 # A step's two levels, or a sine's level and amplitude.

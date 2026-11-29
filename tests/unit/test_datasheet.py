@@ -215,6 +215,10 @@ def test_the_tool_reads_a_datasheet_under_an_allowed_root(
     assert tools.read_datasheet("kept.pdf", pages=[1])["rows_found"] == 2
     nothing = tools.read_datasheet(str(inside), pages=[3])
     assert nothing["rows"] == [] and "No table" in nothing["notes"][-1]
+    # A search for an equation says what is searched, not just nothing.
+    missed = tools.read_datasheet(str(inside), search="duty cycle equation")
+    assert missed["rows_found"] == 0
+    assert "never equations or text" in missed["notes"][-1]
     try:
         with pytest.raises(ToolError, match="E_PATH_NOT_ALLOWED"):
             tools.read_datasheet(str(outside))

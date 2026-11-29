@@ -6,9 +6,10 @@ Two kinds, from the repository root:
   wheels for each platform and a launcher for Windows and one for macOS
   and Linux, which run Kairo with ``uvx`` from those wheels. It works on
   any computer with uv installed; nothing else is needed but KiCad.
-- **local** (no ``--wheels``): a launcher with the path of this checkout
-  and of ``uv``, for working on Kairo itself; it always runs the code as
-  it now is, on this computer only.
+- **local** (no ``--wheels``): packages ``kairo-shim.exe`` and a cached
+  ``shim-manifest.json`` pointing at this checkout's virtual environment
+  so MCP initialization and tool discovery finish instantly without
+  spawning Python until a tool or prompt is invoked.
 
 ::
 
@@ -22,16 +23,141 @@ Advanced settings, Install Extension. Its icon, a zener diode, is
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import shutil
+import subprocess
+import sys
+import time
 import zipfile
 from pathlib import Path
 
-from kairo import __version__
-from kairo.server import TOOL_DOCS
+from mcp.server.mcpserver import MCPServer
+from mcp.types import LATEST_PROTOCOL_VERSION
+
+from kairo import TIERS, __version__, protocol
+from kairo.server import TOOL_DOCS, Settings, build_server
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent.parent
+SHIM_CRATE = REPOSITORY / "rust" / "kairo_shim"
+
+
+def _shim_exe_name() -> str:
+    return "kairo-shim.exe" if sys.platform == "win32" else "kairo-shim"
+
+
+def ensure_shim_binary() -> Path:
+    """Build ``kairo-shim`` in release mode when missing or stale.
+
+    Returns:
+        Path to the compiled release executable.
+
+    Raises:
+        FileNotFoundError: If ``cargo`` is not on the path or the built
+            executable is still missing after building.
+    """
+    binary = SHIM_CRATE / "target" / "release" / _shim_exe_name()
+    sources = [SHIM_CRATE / "Cargo.toml", *sorted((SHIM_CRATE / "src").glob("*.rs"))]
+    if binary.is_file() and sources:
+        newest_src = max(path.stat().st_mtime_ns for path in sources)
+        if binary.stat().st_mtime_ns >= newest_src:
+            return binary
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise FileNotFoundError("cargo is not on the path")
+    subprocess.run([cargo, "build", "--release"], cwd=SHIM_CRATE, check=True)
+    if not binary.is_file():
+        raise FileNotFoundError(f"built shim binary not found at {binary}")
+    return binary
+
+
+async def _collect_tier_lists(
+    full_server: MCPServer, lazy_server: MCPServer
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+    full_tools = await full_server.list_tools()
+    lazy_tools = await lazy_server.list_tools()
+    prompts = await full_server.list_prompts()
+    return (
+        [t.model_dump(by_alias=True, exclude_none=True) for t in full_tools],
+        [t.model_dump(by_alias=True, exclude_none=True) for t in lazy_tools],
+        [p.model_dump(by_alias=True, exclude_none=True) for p in prompts],
+    )
+
+
+def shim_manifest(
+    fixed: tuple[tuple[str, str], ...] = (),
+    lazy_tools: bool = False,
+    idle_timeout_s: int = 600,
+    backend_command: str | None = None,
+    backend_cwd: str | None = None,
+) -> dict[str, object]:
+    """Generate the cached manifest read by ``kairo-shim``.
+
+    Args:
+        fixed: Server options and their values forwarded before client args.
+        lazy_tools: Whether the shim should start clients with only
+            ``kairo_start`` until activated.
+        idle_timeout_s: Seconds of inactivity after which the shim shuts down
+            the Python backend process (0 disables idle shutdown).
+        backend_command: Override the executable spawned for the backend.
+        backend_cwd: Override the working directory of the backend process.
+
+    Returns:
+        JSON-serializable ``shim-manifest.json`` data covering all tiers.
+    """
+    venv_python = (
+        REPOSITORY
+        / ".venv"
+        / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    )
+    command = backend_command or (
+        str(venv_python) if venv_python.is_file() else sys.executable
+    )
+    cwd = backend_cwd if backend_cwd is not None else str(REPOSITORY)
+    flat_fixed = [part for pair in fixed for part in pair]
+
+    tiers_data: dict[str, object] = {}
+    for tier in TIERS:
+        full_server = build_server(
+            Settings(
+                allowed_roots=(REPOSITORY,),
+                cache_dir=REPOSITORY,
+                tier=tier,
+                lazy_tools=False,
+            )
+        )
+        lazy_server = build_server(
+            Settings(
+                allowed_roots=(REPOSITORY,),
+                cache_dir=REPOSITORY,
+                tier=tier,
+                lazy_tools=True,
+            )
+        )
+        tools, lazy_list, prompts = asyncio.run(
+            _collect_tier_lists(full_server, lazy_server)
+        )
+        tiers_data[tier] = {
+            "instructions": protocol.instructions(tier),
+            "lazy_instructions": protocol.lazy_instructions(),
+            "tools": tools,
+            "lazy_tools": lazy_list,
+            "prompts": prompts,
+        }
+
+    return {
+        "version": __version__,
+        "protocol_version": str(LATEST_PROTOCOL_VERSION),
+        "lazy_tools": lazy_tools,
+        "idle_timeout_s": idle_timeout_s,
+        "backend": {
+            "command": command,
+            "args": ["-m", "kairo", *flat_fixed],
+            "cwd": cwd,
+        },
+        "tiers": tiers_data,
+    }
 
 
 def manifest(default_root: str | None, portable: bool = False) -> dict[str, object]:
@@ -77,12 +203,13 @@ def manifest(default_root: str | None, portable: bool = False) -> dict[str, obje
         }
         platforms = ["win32", "darwin", "linux"]
     else:
+        shim = _shim_exe_name()
         server = {
             "type": "binary",
-            "entry_point": "launch.cmd",
-            "mcp_config": {"command": "${__dirname}/launch.cmd", "args": arguments},
+            "entry_point": shim,
+            "mcp_config": {"command": f"${{__dirname}}/{shim}", "args": arguments},
         }
-        platforms = ["win32"]
+        platforms = [sys.platform]
     return {
         "manifest_version": "0.2",
         "name": "kairo",
@@ -166,25 +293,31 @@ def build(
     default_root: str | None,
     fixed: tuple[tuple[str, str], ...] = (),
     wheels: Path | None = None,
+    lazy_tools: bool = False,
+    idle_timeout_s: int = 600,
 ) -> Path:
     """Write the extension file.
 
     Args:
         output: Where to write it.
         default_root: The folder offered as the projects folder, if any.
-        wheels: A folder of Kairo's wheels, to make the portable extension
-            that carries them; none for this checkout's.
         fixed: Server options and their values to put in the launcher,
             such as ``("--ngspice", "C:/ngspice/bin/ngspice_con.exe")``.
             They are this machine's paths, so they belong with the
             launcher and not among the settings a user fills in.
+        wheels: A folder of Kairo's wheels, to make the portable extension
+            that carries them; none for this checkout's.
+        lazy_tools: Whether the local bundle starts with only
+            ``kairo_start`` until activated.
+        idle_timeout_s: Inactivity seconds before the local shim shuts down
+            the Python backend process (0 disables idle shutdown).
 
     Returns:
         The file written.
 
     Raises:
-        FileNotFoundError: If ``uv`` is not on the path, or ``wheels`` holds
-            no wheel.
+        FileNotFoundError: If ``wheels`` holds no wheel, or ``cargo`` is
+            not on the path when building the shim.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     if wheels is not None:
@@ -203,34 +336,77 @@ def build(
             for wheel in found:
                 bundle.write(wheel, f"wheels/{wheel.name}")
         return output
-    uv = shutil.which("uv")
-    if uv is None:
-        raise FileNotFoundError("uv is not on the path")
-    # Through the interpreter, not the kairo command: a running kairo.exe
-    # cannot be replaced, so uv could not rebuild the environment while a
-    # client had the server open.
-    options = "".join(f' {name} "{value}"' for name, value in fixed)
-    # %~dp0 is the launcher's own folder, where Claude Desktop unpacked the
-    # manifest; server_info compares it with the tools this build has. It
-    # ends in a backslash, which would escape the closing quote, hence the
-    # trailing dot.
-    launcher = (
-        f'@echo off\r\n"{uv}" run --directory "{REPOSITORY}" python -m kairo'
-        f'{options} --bundle-dir "%~dp0." %*\r\n'
-    )
+    shim_exe = ensure_shim_binary()
+    cached = shim_manifest(fixed, lazy_tools=lazy_tools, idle_timeout_s=idle_timeout_s)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as bundle:
         bundle.writestr("manifest.json", json.dumps(manifest(default_root), indent=2))
-        bundle.writestr("launch.cmd", launcher)
+        bundle.writestr("shim-manifest.json", json.dumps(cached, indent=2))
+        bundle.write(shim_exe, _shim_exe_name())
         bundle.write(HERE / "icon.png", "icon.png")
     return output
 
 
+def build_standalone(
+    directory: Path,
+    fixed: tuple[tuple[str, str], ...] = (),
+    lazy_tools: bool = False,
+    idle_timeout_s: int = 600,
+) -> Path:
+    """Write the standalone shim executable and ``shim-manifest.json``.
+
+    Args:
+        directory: Folder where the binary and manifest are written.
+        fixed: Server options and their values forwarded before client args.
+        lazy_tools: Whether the shim should start clients with only
+            ``kairo_start`` until activated.
+        idle_timeout_s: Seconds of inactivity before the shim shuts down the
+            Python backend process (0 disables idle shutdown).
+
+    Returns:
+        Path to the copied shim executable.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    shim_src = ensure_shim_binary()
+    shim_dst = directory / _shim_exe_name()
+    if not shim_dst.is_file() or shim_dst.read_bytes() != shim_src.read_bytes():
+        try:
+            shutil.copy2(shim_src, shim_dst)
+        except PermissionError:
+            backup = (
+                REPOSITORY
+                / "rust"
+                / "kairo_shim"
+                / "target"
+                / f"{_shim_exe_name()}.old.{time.time_ns()}"
+            )
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shim_dst.replace(backup)
+                shutil.copy2(shim_src, shim_dst)
+            except OSError as exc:
+                print(
+                    f"warning: could not overwrite {shim_dst} ({exc}); "
+                    "refreshing manifest only",
+                    file=sys.stderr,
+                )
+    cached = shim_manifest(fixed, lazy_tools=lazy_tools, idle_timeout_s=idle_timeout_s)
+    (directory / "shim-manifest.json").write_text(
+        json.dumps(cached, indent=2), encoding="utf-8"
+    )
+    return shim_dst
+
+
 def main() -> None:
-    """Build ``dist/kairo.mcpb`` and say where it is."""
+    """Build ``dist/kairo.mcpb`` or a standalone shim folder."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--default-root", help="folder offered as the projects folder")
     parser.add_argument(
         "--output", type=Path, default=REPOSITORY / "dist" / "kairo.mcpb"
+    )
+    parser.add_argument(
+        "--standalone-dir",
+        type=Path,
+        help="folder to write the standalone shim binary and shim-manifest.json",
     )
     parser.add_argument("--ngspice", help="path of ngspice, for simulate")
     parser.add_argument("--xyce", help="path of Xyce, for simulate")
@@ -239,6 +415,17 @@ def main() -> None:
         "--wheels",
         type=Path,
         help="folder of Kairo's wheels: build the portable extension",
+    )
+    parser.add_argument(
+        "--lazy-tools",
+        action="store_true",
+        help="start with only kairo_start until a circuit task starts",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=600,
+        help="seconds of inactivity before the local shim exits Python (0 disables)",
     )
     args = parser.parse_args()
     fixed = tuple(
@@ -250,7 +437,26 @@ def main() -> None:
         )
         if value
     )
-    print(build(args.output, args.default_root, fixed, args.wheels))
+    if args.standalone_dir is not None:
+        print(
+            build_standalone(
+                args.standalone_dir,
+                fixed,
+                lazy_tools=args.lazy_tools,
+                idle_timeout_s=args.idle_timeout,
+            )
+        )
+        return
+    print(
+        build(
+            args.output,
+            args.default_root,
+            fixed,
+            args.wheels,
+            lazy_tools=args.lazy_tools,
+            idle_timeout_s=args.idle_timeout,
+        )
+    )
 
 
 if __name__ == "__main__":

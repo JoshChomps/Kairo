@@ -487,6 +487,11 @@ def route_board(
     """
     clock = time.perf_counter()
     report: dict[str, Any] = stats if stats is not None else {}
+    names = sorted(
+        {s.net for s in shapes if s.net and not s.net.startswith("unconnected-")}
+    )
+    if not classes:
+        classes = (NetClass("default", 0.25, 0.2, tuple(names)),)
     xs = [x for x, _ in outline]
     ys = [y for _, y in outline]
     p = tune.pitch
@@ -533,9 +538,6 @@ def route_board(
         grid.far_class[j] = NetClass(d.name, d.width, reach + half - grid.narrow, ())
         grid.far_use[j] = array("i", bytes(4 * size))
     class_of = {net: k for k, c in enumerate(classes) for net in c.nets}
-    names = sorted(
-        {s.net for s in shapes if s.net and not s.net.startswith("unconnected-")}
-    )
     net_id = {name: k + 1 for k, name in enumerate(names)}
     # Each class's map of other nets' copper, grown for that class.
     foes = [
@@ -723,6 +725,47 @@ def _via_of(fixed: Sequence[Via]) -> tuple[float, float]:
     return max(set(sizes), key=sizes.count) if sizes else (0.6, 0.3)
 
 
+def _shapes_touch(a: _Shape, b: _Shape) -> bool:
+    """Whether two copper shapes on the same net meet geometrically."""
+    if a.layer != "*" and b.layer != "*" and a.layer != b.layer:
+        return False
+    eps = 1e-6
+    ab, bb = _bounds(a), _bounds(b)
+    if (
+        ab[2] + eps < bb[0]
+        or bb[2] + eps < ab[0]
+        or ab[3] + eps < bb[1]
+        or bb[3] + eps < ab[1]
+    ):
+        return False
+    if a.start is not None and a.end is not None:
+        return _distance(a, b) <= eps
+    if b.start is not None and b.end is not None:
+        return _distance(b, a) <= eps
+    return a.box is not None and b.box is not None
+
+
+def _merge_net_pieces(
+    items: list[tuple[set[int], set[int], _Shape]],
+) -> list[tuple[set[int], set[int]]]:
+    """Merge same-net copper whose cells overlap or whose geometry touches."""
+    merged: list[tuple[set[int], set[int], list[_Shape]]] = []
+    for piece, anchor, shape in items:
+        piece, anchor, shapes = set(piece), set(anchor), [shape]
+        hits = [
+            m
+            for m in merged
+            if m[0] & piece or any(_shapes_touch(shape, prev) for prev in m[2])
+        ]
+        for m in hits:
+            merged.remove(m)
+            piece |= m[0]
+            anchor |= m[1]
+            shapes.extend(m[2])
+        merged.append((piece, anchor, shapes))
+    return [(piece, anchor) for piece, anchor, _ in merged]
+
+
 def _nets(
     grid: Grid,
     shapes: Sequence[_Shape],
@@ -737,7 +780,7 @@ def _nets(
 ) -> list[_Net]:
     """Each net to route, with its copper as pieces of grid cells."""
     names_set = set(names)
-    by_net: dict[str, list[tuple[set[int], set[int]]]] = {}
+    by_net: dict[str, list[tuple[set[int], set[int], _Shape]]] = {}
     escapes: dict[str, set[int]] = {}
     exacts: dict[str, dict[int, tuple[float, float]]] = {}
     necks: dict[str, dict[int, float]] = {}
@@ -797,10 +840,10 @@ def _nets(
         else:
             anchor = set(piece)
         if piece:
-            by_net.setdefault(shape.net, []).append((piece, anchor))
+            by_net.setdefault(shape.net, []).append((piece, anchor, shape))
     nets: list[_Net] = []
     for name in names:
-        merged = _merged(by_net.get(name, []))
+        merged = _merge_net_pieces(by_net.get(name, []))
         if len(merged) > 1:
             nets.append(
                 _Net(

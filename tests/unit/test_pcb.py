@@ -1213,3 +1213,174 @@ def test_parts_in_the_wrong_block_come_first_when_connections_are_left() -> None
     }
     said = next_step(summary, design)
     assert "C1" in said and "blocks" in said
+
+
+def test_route_board_without_net_classes_routes_smd_pads_and_keeps_spacing() -> None:
+    from kairo.ir import Board
+    from kairo.pcb.autoroute import Settings, route_board
+    from kairo.pcb.autoroute.grid import _Shape
+    from kairo.pcb.rules import apply_rules, routing_classes
+
+    shapes = [
+        _Shape("N1", "F.Cu", box=(3.0, 4.0, 4.0, 5.0)),
+        _Shape("N1", "F.Cu", box=(10.0, 4.0, 11.0, 5.0)),
+    ]
+    outline = [(0.0, 0.0), (15.0, 0.0), (15.0, 10.0), (0.0, 10.0)]
+    stats: dict[str, object] = {}
+    tracks, _vias = route_board(
+        shapes, outline, ["F.Cu", "B.Cu"], (), Settings(pitch=0.25), stats=stats
+    )
+    assert tracks and stats["routed"] == stats["connections"] == 1
+    assert stats["unreachable"] == 0
+
+    board = Board.model_validate({"width": "20mm", "height": "20mm", "spacing": "B2"})
+    volts = {"GND": (0.0, 0.0), "HV": (36.0, 36.0)}
+    classes = routing_classes(board, ["GND", "HV"], volts)
+    assert {c.name for c in classes} == {"Default@0-15V", "Default@30-45V"}
+    project: dict[str, object] = {
+        "net_settings": {"classes": [], "meta": {"version": 0}}
+    }
+    apply_rules(project, board, ["GND", "HV"], classes)
+    settings = cast("dict[str, Any]", project["net_settings"])
+    assert {c["name"] for c in settings["classes"]} >= {
+        "Default",
+        "Default@0-15V",
+        "Default@30-45V",
+    }
+
+
+def test_tall_symmetric_connector_aligns_parallel_to_its_edge() -> None:
+    from kairo.pcb.place import facing
+
+    header = Outline(
+        (-1.27, -1.27, 1.27, 8.89),
+        (("1", 0.0, 0.0), ("2", 0.0, 2.54), ("3", 0.0, 5.08), ("4", 0.0, 7.62)),
+        ((1.7, 1.7),) * 4,
+        ("all",) * 4,
+        body=(-1.27, -1.27, 1.27, 8.89),
+        copper=(-0.85, -0.85, 0.85, 8.47),
+    )
+    assert facing(header) == "west"
+    places = place(
+        [Item("J1", header, "in", "west", "west", {"1": "VIN", "2": "S1"})],
+        40,
+        30,
+        clearance=0.5,
+        effort=0.05,
+    )
+    _, _, turn = places["J1"]
+    assert turn == 0.0
+
+
+def test_reference_label_prefers_outside_over_ic_body_centre() -> None:
+    from kairo.pcb.silk import labels
+
+    # Package shaped like SOT-223: pads on left/right, wide plastic body in centre.
+    sot223 = Outline(
+        (-3.6, -3.5, 3.6, 3.5),
+        (("1", -3.15, -2.3), ("2", -3.15, 0.0), ("3", -3.15, 2.3), ("4", 3.15, 0.0)),
+        ((2.15, 1.5), (2.15, 1.5), (2.15, 1.5), (2.15, 3.8)),
+        ("F.Cu",) * 4,
+    )
+    found = labels({"U1": sot223}, {"U1": (20.0, 20.0, 0.0)}, (0.0, 0.0, 40.0, 40.0))
+    mark = found["U1"]
+    assert mark.printed
+    assert not (mark.x == pytest.approx(20.0) and mark.y == pytest.approx(20.0))
+    assert mark.y < 20.0 - 3.5 or mark.y > 20.0 + 3.5
+
+
+def test_reference_label_nudges_inside_board_edge_instead_of_falling_to_fab() -> None:
+    from kairo.pcb.silk import CHAR_WIDTH, LINE_HEIGHT, labels
+
+    chip = Outline(
+        (-1.4, -0.75, 1.4, 0.75),
+        (("1", -0.75, 0.0), ("2", 0.75, 0.0)),
+        ((0.8, 0.8), (0.8, 0.8)),
+        ("F.Cu", "F.Cu"),
+    )
+    places = {"D1": (60.75, 57.0, 180.0), "R4": (60.0, 54.25, -90.0)}
+    found = labels({"D1": chip, "R4": chip}, places, (30.0, 30.0, 72.0, 58.0))
+    mark = found["D1"]
+    assert mark.printed
+    w, h = len("D1") * mark.size * CHAR_WIDTH, mark.size * LINE_HEIGHT
+    if round(mark.angle) % 180 == 90:
+        w, h = h, w
+    box = (mark.x - w / 2, mark.y - h / 2, mark.x + w / 2, mark.y + h / 2)
+    assert box[0] >= 30.5 and box[1] >= 30.5 and box[2] <= 71.5 and box[3] <= 57.5
+    pads = [
+        (60.75 - 0.75 - 0.4, 57.0 - 0.4, 60.75 - 0.75 + 0.4, 57.0 + 0.4),
+        (60.75 + 0.75 - 0.4, 57.0 - 0.4, 60.75 + 0.75 + 0.4, 57.0 + 0.4),
+        (60.0 - 0.4, 54.25 - 0.75 - 0.4, 60.0 + 0.4, 54.25 - 0.75 + 0.4),
+        (60.0 - 0.4, 54.25 + 0.75 - 0.4, 60.0 + 0.4, 54.25 + 0.75 + 0.4),
+    ]
+    assert not any(
+        box[0] < p[2] and p[0] < box[2] and box[1] < p[3] and p[1] < box[3]
+        for p in pads
+    )
+
+
+def test_route_board_does_not_re_route_tracks_meeting_off_grid() -> None:
+    from kairo.pcb.autoroute import Settings, route_board
+    from kairo.pcb.autoroute.grid import _Shape
+
+    # Two tracks on the same net meeting at (48.3625, 50.6125), between
+    # 0.25 mm grid centres, have disjoint cell sets and must still merge.
+    shapes = [
+        _Shape("/SENSE_DIV", "F.Cu", box=(47.0, 49.85, 47.65, 50.65)),
+        _Shape("/SENSE_DIV", "F.Cu", box=(48.85, 49.85, 49.5, 50.65)),
+        _Shape("/SENSE_DIV", "F.Cu", box=(48.0625, 52.0, 48.6625, 52.6)),
+        _Shape(
+            "/SENSE_DIV",
+            "F.Cu",
+            start=(47.325, 50.25),
+            end=(49.175, 50.25),
+            radius=0.125,
+        ),
+        _Shape(
+            "/SENSE_DIV", "F.Cu", start=(48.0, 50.25), end=(48.25, 50.5), radius=0.125
+        ),
+        _Shape(
+            "/SENSE_DIV",
+            "F.Cu",
+            start=(48.25, 50.5),
+            end=(48.3625, 50.6125),
+            radius=0.125,
+        ),
+        _Shape(
+            "/SENSE_DIV",
+            "F.Cu",
+            start=(48.3625, 50.6125),
+            end=(48.3625, 52.3),
+            radius=0.125,
+        ),
+    ]
+    outline = [(30.0, 30.0), (72.0, 30.0), (72.0, 58.0), (30.0, 58.0)]
+    stats: dict[str, object] = {}
+    tracks, vias = route_board(
+        shapes, outline, ["F.Cu", "B.Cu"], (), Settings(pitch=0.25), stats=stats
+    )
+    assert tracks == [] and vias == []
+    assert stats["connections"] == 0
+
+
+def test_route_board_unfolds_dogleg_acute_hairpins() -> None:
+    from kairo.pcb.autoroute import Settings, route_board
+    from kairo.pcb.autoroute.grid import _Shape
+    from kairo.pcb.evaluate import measure
+
+    # Reproduces kairo_ldo_filter_demo /FILT_OUT where an off-grid pad
+    # centre creates a dogleg hairpin if legs emit independently.
+    shapes = [
+        _Shape("/FILT_OUT", "F.Cu", box=(36.825, 60.1, 37.625, 60.9)),
+        _Shape("/FILT_OUT", "*", box=(30.65, 59.48, 32.35, 61.18)),
+    ]
+    outline = [(30.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)]
+    stats: dict[str, object] = {}
+    tracks, vias = route_board(
+        shapes, outline, ["F.Cu", "B.Cu"], (), Settings(pitch=0.25), stats=stats
+    )
+    assert stats["routed"] == stats["connections"] == 1
+    ev = measure(
+        [(t.net, t.layer, t.start, t.end) for t in tracks], [v.net for v in vias]
+    )
+    assert ev.bends.get("acute", 0) == 0

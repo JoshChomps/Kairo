@@ -26,23 +26,47 @@ async def call_all(params: StdioServerParameters, project: Path) -> dict[str, An
     results: dict[str, Any] = {}
     async with Client(params) as client:
         results["tools"] = sorted(t.name for t in (await client.list_tools()).tools)
-        calls: dict[str, dict[str, Any]] = {
-            "list_projects": {},
-            "project_summary": {"project": str(project)},
-            "read_schematic": {"project": str(project)},
-            "trace_net": {"project": str(project), "net": "/ANT"},
-            "run_erc": {"project": str(project)},
-            "render_schematic": {"project": str(project)},
-            "find_symbol": {"query": "AMS1117-3.3"},
-            "get_symbol_pins": {"lib_id": "Regulator_Linear:AMS1117-3.3"},
-            "find_footprint": {"query": "SOT-223-3_TabPin2"},
-            "server_info": {},
-            "recent_calls": {},
-        }
-        for name, arguments in calls.items():
+        calls: tuple[tuple[str, str, dict[str, Any]], ...] = (
+            ("list_projects", "project", {"action": "list"}),
+            (
+                "project_summary",
+                "project",
+                {"action": "summary", "project": str(project)},
+            ),
+            ("read_schematic", "project", {"action": "read", "project": str(project)}),
+            (
+                "trace_net",
+                "project",
+                {"action": "trace_net", "project": str(project), "net": "/ANT"},
+            ),
+            ("run_erc", "project", {"action": "erc", "project": str(project)}),
+            (
+                "render_schematic",
+                "project",
+                {"action": "render", "project": str(project)},
+            ),
+            (
+                "find_symbol",
+                "library",
+                {"action": "find_symbol", "query": "AMS1117-3.3"},
+            ),
+            (
+                "get_symbol_pins",
+                "library",
+                {"action": "symbol_pins", "lib_id": "Regulator_Linear:AMS1117-3.3"},
+            ),
+            (
+                "find_footprint",
+                "library",
+                {"action": "find_footprint", "query": "SOT-223-3_TabPin2"},
+            ),
+            ("server_info", "server", {"action": "info"}),
+            ("recent_calls", "server", {"action": "recent_calls"}),
+        )
+        for key, name, arguments in calls:
             result = await client.call_tool(name, arguments)
-            assert not result.is_error, (name, result.content)
-            results[name] = result.structured_content
+            assert not result.is_error, (key, name, result.content)
+            results[key] = result.structured_content
     return results
 
 
@@ -67,9 +91,9 @@ def test_every_tool_answers_over_stdio_on_a_real_board(
     )
     results = asyncio.run(call_all(params, project))
 
-    # The default tier is read: the tools that look, describe, and say
-    # which build serves and what it was asked.
-    assert len(results["tools"]) == 18
+    # The default tier is read: the 4 consolidated read tools, with no `go` tool.
+    assert len(results["tools"]) == 4
+    assert "go" not in results["tools"]
     assert results["list_projects"]["projects_total"] == 1
     summary = results["project_summary"]
     assert (summary["component_count"], summary["net_count"]) == (67, 93)
@@ -92,6 +116,6 @@ def test_every_tool_answers_over_stdio_on_a_real_board(
     assert results["find_footprint"]["footprints"][0]["pad_count"] == 4
     assert results["server_info"]["extension"] == {"status": "not_an_extension"}
     assert results["server_info"]["programs"]["kicad_cli"]["path"] is not None
-    assert results["recent_calls"]["by_tool"]["find_footprint"]["calls"] == 1
+    assert results["recent_calls"]["by_tool"]["library.find_footprint"]["calls"] == 1
     # Reading a project leaves nothing behind in it.
     assert sorted(p.name for p in project.iterdir()) == before

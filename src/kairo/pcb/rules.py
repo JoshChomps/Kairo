@@ -33,6 +33,7 @@ from typing import Any
 from kairo.calc.spacing import board_spacing
 from kairo.ir import Board, Design, NetClass
 from kairo.pcb.specctra import NetClass as RoutingClass
+from kairo.units import Quantity
 
 #: The width of a voltage band, in volts: two nets in neighbouring bands
 #: are at most 30 V apart, where IPC-2221's spacing steps up.
@@ -93,7 +94,17 @@ def routing_classes(
         spacing in ``apart``.
     """
     if not board.net_classes:
-        return []
+        if board.spacing is None or not volts:
+            return []
+        plain_classes = [
+            RoutingClass(
+                "default",
+                0.25,
+                0.2,
+                tuple(n for n in nets if not n.startswith("unconnected-")),
+            )
+        ]
+        return _by_voltage(plain_classes, volts, board.spacing)
     plain_classes = _plain_classes(board, nets)
     if board.spacing is None or not volts:
         return plain_classes
@@ -231,7 +242,7 @@ def apply_rules(
         classes: The router's classes (`routing_classes`), split by
             voltage, to write instead of the board's own.
     """
-    if board.net_classes:
+    if board.net_classes or (classes and any(c.apart for c in classes)):
         settings = project.setdefault("net_settings", {})
         patterns: list[dict[str, str]] = []
         if classes is None:
@@ -285,7 +296,14 @@ def apply_rules(
 
 
 def _default(board: Board) -> NetClass:
-    return next(c for c in board.net_classes if c.name == "Default")
+    return next(
+        (c for c in board.net_classes if c.name == "Default"),
+        NetClass(
+            name="Default",
+            track=Quantity(0.25, "mm"),
+            clearance=Quantity(0.2, "mm"),
+        ),
+    )
 
 
 def _kicad_class(c: NetClass, board: Board) -> dict[str, Any]:

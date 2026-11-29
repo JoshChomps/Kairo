@@ -6,10 +6,13 @@ import argparse
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from kairo import __version__
+from kairo import TIERS, __version__
 from kairo.guard import CALLS_PER_WINDOW
-from kairo.server import TIERS, Settings, build_server, default_cache_dir
+
+if TYPE_CHECKING:
+    from kairo.server import Settings
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,6 +121,14 @@ def build_parser() -> argparse.ArgumentParser:
             "launcher so server_info can check its manifest"
         ),
     )
+    parser.add_argument(
+        "--lazy-tools",
+        action="store_true",
+        help=(
+            "start with only kairo_start registered and reveal the tier's "
+            "full toolset via notifications/tools/list_changed when started"
+        ),
+    )
     return parser
 
 
@@ -130,6 +141,8 @@ def settings_from(args: argparse.Namespace) -> Settings:
     Returns:
         The settings, with defaults filled in.
     """
+    from kairo.server import Settings, default_cache_dir
+
     roots: list[Path] = args.allowed_root or [Path.cwd()]
     cache: Path = args.cache_dir or default_cache_dir(os.environ)
     kicad_cli: Path | None = args.kicad_cli
@@ -146,6 +159,7 @@ def settings_from(args: argparse.Namespace) -> Settings:
         calls_per_ten_minutes=max(args.calls_per_ten_minutes, 0),
         bundle_dir=args.bundle_dir,
         tools_dir=args.tools_dir,
+        lazy_tools=bool(args.lazy_tools),
     )
 
 
@@ -161,5 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ``--help`` and ``--version`` exit through argparse with code 0.
     """
     args = build_parser().parse_args(argv)
+    from kairo.server import build_server
+
     build_server(settings_from(args)).run("stdio")
     return 0

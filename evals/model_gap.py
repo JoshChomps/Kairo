@@ -11,9 +11,13 @@ records and from Kairo alone::
     uv run python evals/model_gap.py replay    # send the recorded calls again
     uv run python evals/model_gap.py route     # the calls each public design needs
 
-``sort`` reads the recorded runs and calls nothing. ``replay`` sends every
-recorded design and footprint search to this build's tools and counts what is
-accepted now, so a change to Kairo shows on the very inputs models produced.
+``sort`` reads the recorded runs and calls nothing. ``replay`` sends the
+recorded designs and footprint searches of the diagnosis set
+(`evals/split.json`) to this build's tools and counts what is accepted now,
+and each error code met, so a change to Kairo shows on the very inputs
+models produced. The check set's records are not replayed: a change is not
+shaped on what is only counted (eval protocol, revision R9).
+``--run`` keeps the replay to one run's folder.
 ``route`` counts the fewest tool calls a model needs for each public reference
 design looked up one thing at a time, and the characters of the tool list it
 pays for on every turn.
@@ -27,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import tempfile
 from collections import Counter
@@ -38,6 +43,25 @@ RESULTS = HERE / "results"
 DESIGNS = HERE / "reference_designs"
 #: The turns `evals/model_run.py` gives a model.
 MAX_TURNS = 30
+SPLIT = HERE / "split.json"
+_CODE = re.compile(r"\bE_[A-Z_]+\b")
+_CANONICAL_ACTIONS: dict[tuple[str, str], str] = {
+    ("project", "open"): "open_in_kicad",
+    ("library", "find_symbol"): "find_symbol",
+    ("library", "symbol_pins"): "get_symbol_pins",
+    ("library", "find_footprint"): "find_footprint",
+    ("library", "schema"): "design_schema",
+    ("analyze", "plan"): "plan_design",
+    ("design", "apply"): "apply_design",
+    ("design", "edit"): "edit_design",
+}
+
+
+def _canonical_tool(call: dict[str, Any]) -> str:
+    tool = str(call.get("tool", ""))
+    args = call.get("arguments")
+    action = str(args.get("action", "")) if isinstance(args, dict) else ""
+    return _CANONICAL_ACTIONS.get((tool, action), tool)
 
 
 def recorded_runs() -> list[Path]:
@@ -59,7 +83,7 @@ def cause(call: dict[str, Any], seen: set[str]) -> str:
     Returns:
         The class of the call.
     """
-    tool, text = call["tool"], str(call["result"])
+    tool, text = _canonical_tool(call), str(call["result"])
     if "E_REPEATED_CALL" in text or "E_REPEATED_FAILURE" in text:
         return "ignored a stop refusal"
     if tool in ("plan_design", "apply_design", "edit_design"):
@@ -82,7 +106,7 @@ def cause(call: dict[str, Any], seen: set[str]) -> str:
 
 def ending(figures: dict[str, Any], calls: list[dict[str, Any]]) -> str:
     """Why one recorded attempt ended without a build."""
-    design_calls = [c for c in calls if c["tool"].endswith("_design")]
+    design_calls = [c for c in calls if _canonical_tool(c).endswith("_design")]
     malformed = sum(1 for c in design_calls if c["error"])
     guarded = sum(1 for c in calls if "E_REPEATED" in str(c["result"]))
     if figures["ended"] == "turns":
@@ -126,11 +150,20 @@ def sort_runs() -> int:
     return 0
 
 
-def _replay() -> Counter[str]:
-    """Each recorded input through the tools themselves.
+def diagnosis_set() -> set[str]:
+    """The designs whose records may be read to find causes."""
+    return set(json.loads(SPLIT.read_text(encoding="utf-8"))["diagnosis"])
+
+
+def _replay(run: str | None = None) -> Counter[str]:
+    """Each recorded input of the diagnosis set through the tools themselves.
 
     The tools are called directly, not through the server, whose loop guard
     would refuse a repeated input and be counted as Kairo refusing its shape.
+    Each error code a design's reply holds is counted once per design.
+
+    Args:
+        run: Only this run's folder name, or every recorded run.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -141,31 +174,45 @@ def _replay() -> Counter[str]:
     work = Path(tempfile.mkdtemp(prefix="kairo-replay-"))
     workspace = Workspace(Settings((work,), work / "_cache", None, tier="write"))
     tools = DesignTools(workspace)
+    readable = diagnosis_set()
     for folder in recorded_runs():
+        if folder.name not in readable or (run and folder.parent.name != run):
+            continue
         calls = json.loads((folder / "transcript.json").read_text(encoding="utf-8"))
         for call in calls:
             arguments = call["arguments"]
-            if call["tool"] in ("plan_design", "apply_design"):
+            tool_name = _canonical_tool(call)
+            if tool_name in ("plan_design", "apply_design"):
                 try:
                     planned = tools.plan_design(arguments.get("design", {}))
-                except ToolError:
+                except ToolError as exc:
                     tally["design refused"] += 1
+                    for code in dict.fromkeys(_CODE.findall(str(exc))):
+                        tally[f"code {code}"] += 1
                     continue
                 tally["design parsed"] += 1
+                for code in dict.fromkeys(_CODE.findall(json.dumps(planned))):
+                    tally[f"code {code}"] += 1
                 tally["design can be applied"] += bool(planned["can_apply"])
-            elif call["tool"] == "find_footprint":
-                found = workspace.find_footprint(**arguments)["footprints"]
+            elif tool_name == "find_footprint":
+                found = workspace.find_footprint(
+                    query=arguments["query"],
+                    **({"limit": arguments["limit"]} if "limit" in arguments else {}),
+                )["footprints"]
                 tally[f"search {'found' if found else 'empty'}"] += 1
     return tally
 
 
-def replay() -> int:
-    """Send the recorded designs and searches to this build, and count.
+def replay(run: str | None = None) -> int:
+    """Send the diagnosis set's recorded designs and searches, and count.
+
+    Args:
+        run: Only this run's folder name, or every recorded run.
 
     Returns:
         0 always.
     """
-    tally = _replay()
+    tally = _replay(run)
     for name, number in sorted(tally.items()):
         print(f"{number:4d}  {name}")
     return 0
@@ -221,12 +268,11 @@ def main() -> int:
     """Run one measurement from the command line."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("measurement", choices=("sort", "replay", "route"))
+    parser.add_argument("--run", help="replay only this run's folder name")
     args = parser.parse_args()
-    measurements = {
-        "sort": sort_runs,
-        "replay": replay,
-        "route": route,
-    }
+    if args.measurement == "replay":
+        return replay(args.run)
+    measurements = {"sort": sort_runs, "route": route}
     return measurements[args.measurement]()
 
 

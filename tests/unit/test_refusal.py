@@ -83,7 +83,7 @@ def test_a_refusal_carries_the_code_the_error_and_what_to_do() -> None:
         "fix": REMEDIES["E_PATH_NOT_ALLOWED"].fix,
         "retryable": False,
     }
-    assert "list_projects" in answer["fix"]
+    assert "project (action 'list')" in answer["fix"]
 
 
 def test_only_a_fault_outside_the_call_is_worth_retrying() -> None:

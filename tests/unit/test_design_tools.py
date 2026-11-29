@@ -54,31 +54,9 @@ def test_each_tier_offers_its_tools_and_those_below() -> None:
 
     read, propose, write = (offered(tier) for tier in TIERS)
     assert read < propose < write == set(TOOL_DOCS)
-    assert {"design_schema", "accuracy_report", "read_schematic"} <= read
-    assert read.isdisjoint(
-        {"calc", "plan_design", "apply_design", "edit_design", "undo"}
-    )
-    assert propose - read == {
-        "calc",
-        "compare_options",
-        "check_schematic",
-        "analyze_power_tree",
-        "plan_design",
-        "save_part",
-        "simulate",
-        "simulate_schematic",
-        "verify_design",
-    }
-    assert write - propose == {
-        "apply_design",
-        "edit_design",
-        "make_board",
-        "edit_schematic",
-        "review_project",
-        "save_facts",
-        "set_value",
-        "undo",
-    }
+    assert read == {"project", "library", "parts", "server"}
+    assert propose - read == {"calc", "analyze"}
+    assert write - propose == {"design", "schematic", "board"}
     for name, doc in TOOL_DOCS.items():
         assert doc.tier in TIERS, name
     with pytest.raises(ValueError, match="tier must be one of"):
@@ -200,7 +178,7 @@ def test_a_malformed_design_names_the_fields(tools: DesignTools) -> None:
     message = str(caught.value)
     assert message.startswith("E_DESIGN_INVALID")
     assert "nets.+3V3.voltage" in message and "loads.0.current" in message
-    assert "design_schema" in message
+    assert "library (action 'schema', part 'design')" in message
 
 
 def test_a_figure_beside_lib_id_is_pointed_to_params(tools: DesignTools) -> None:
@@ -213,6 +191,28 @@ def test_a_figure_beside_lib_id_is_pointed_to_params(tools: DesignTools) -> None
     assert "write it as components.R1.params.p_rating" in message
     # A key that is no parameter is not sent there.
     assert "components.R1.colour: Extra inputs are not permitted" in message
+
+
+def test_a_requirement_nested_under_its_type_is_shown_flat(
+    tools: DesignTools,
+) -> None:
+    bad = ldo()
+    bad["requirements"] = [
+        # Both nestings a model sent in the run of 2026-11-08.
+        {"type": {"max_rail_current": {"net": "+3V3", "value": "0.3A"}}},
+        {"max_ripple": {"net": "+3V3", "value": "10mV"}},
+        {"type": "no_such_check"},
+    ]
+    with pytest.raises(ToolError) as caught:
+        tools.plan_design(bad)
+    message = str(caught.value)
+    assert (
+        "requirements.0: a requirement is one flat object with its type as text; "
+        'write it as {"type":"max_rail_current","net":"+3V3","value":"0.3A"}'
+    ) in message
+    assert 'write it as {"type":"max_ripple","net":"+3V3","value":"10mV"}' in message
+    # A type that is not nested is left to the plain message.
+    assert "requirements.2: Input tag 'no_such_check'" in message
 
 
 def test_a_quantity_written_as_value_and_unit_is_read_as_the_quantity(
@@ -245,20 +245,29 @@ def test_a_quantity_written_as_value_and_unit_is_read_as_the_quantity(
         tools.plan_design(flag)
 
 
-def test_a_pin_listing_its_nets_is_answered_with_the_line_to_write(
+def test_a_pin_listing_its_nets_is_read_as_each_nets_pin(
     tools: DesignTools,
 ) -> None:
-    # A model wrote "D1.K": ["GND"] four times; "'GND' is not REF.PIN" did
-    # not say what to write instead.
+    # A model wrote "D1.K": ["GND"], and after being given the exact line
+    # to write instead, wrote such an entry seven more times. The entry
+    # says the same join as "GND": [..., "D1.K"], so it is read that way
+    # and the reply says so.
     backwards = ldo()
     backwards["connections"]["GND"].remove("D1.K")
     backwards["connections"]["D1.K"] = ["GND"]
+    plan = tools.plan_design(backwards)
+    assert plan["can_apply"] == tools.plan_design(ldo())["can_apply"]
+    turned = [
+        f for f in plan["verifier"]["findings"] if f["code"] == "W_CONNECTION_TURNED"
+    ]
+    assert len(turned) == 1
+    assert "D1.K on GND" in turned[0]["message"]
+    # Turned onto a second net, the pin is on two nets, refused as ever.
+    twice = ldo()
+    twice["connections"]["D1.K"] = ["LED_A"]
     with pytest.raises(ToolError) as caught:
-        tools.plan_design(backwards)
-    message = str(caught.value)
-    assert "not each pin's nets" in message
-    assert '"GND": [..., "D1.K"]' in message
-    assert "is not REF.PIN" not in message
+        tools.plan_design(twice)
+    assert "D1.K is on both" in str(caught.value)
     # A key that is no pin of the design is refused as before, since what
     # was meant is not known.
     unknown = ldo()
@@ -589,13 +598,10 @@ def test_there_is_a_hard_limit_on_attempts(
 
 #: The tools whose design or operations a model may send as JSON text.
 TEXT_ARGUMENTS = {
-    "accuracy_report": "design",
-    "analyze_power_tree": "design",
-    "plan_design": "design",
-    "simulate": "design",
-    "apply_design": "design",
-    "edit_design": "operations",
-    "edit_schematic": "operations",
+    "analyze": ("design",),
+    "design": ("design", "operations"),
+    "schematic": ("operations",),
+    "board": ("design",),
 }
 
 
@@ -636,12 +642,13 @@ def test_the_server_lets_a_design_or_operations_through_as_text(
     settings = Settings((tmp_path,), tmp_path / "cache", tier="write")
     listed: Any = asyncio.run(build_server(settings).list_tools())
     schemas = {tool.name: tool.input_schema for tool in listed}
-    for name, argument in TEXT_ARGUMENTS.items():
-        kinds = {
-            option.get("type")
-            for option in schemas[name]["properties"][argument]["anyOf"]
-        }
-        assert "string" in kinds, name
+    for name, arguments in TEXT_ARGUMENTS.items():
+        for argument in arguments:
+            kinds = {
+                option.get("type")
+                for option in schemas[name]["properties"][argument]["anyOf"]
+            }
+            assert "string" in kinds, (name, argument)
 
 
 def test_only_projects_this_server_built_can_be_edited_or_undone(
@@ -662,15 +669,25 @@ def test_only_projects_this_server_built_can_be_edited_or_undone(
 def test_the_schema_tool_gives_the_shape(tools: DesignTools) -> None:
     schema = tools.design_schema()
     # What writing a design needs; the edit operations are asked for apart.
-    assert set(schema) == {"design", "example", "parameters", "rules", "more"}
-    assert set(tools.design_schema("patch")) == {"patch_operations", "more"}
-    assert set(tools.design_schema("all")) == {
+    assert set(schema) == {
         "design",
         "example",
-        "patch_operations",
         "parameters",
         "rules",
+        "notation",
+        "more",
     }
+    assert set(tools.design_schema("patch")) == {
+        "notation",
+        "patch_operations",
+        "more",
+    }
+    # The short parts lead, so a client that cuts a long answer keeps them.
+    assert list(schema)[:3] == ["example", "parameters", "rules"]
+    # No part gives everything: at 32,947 characters it overran a small
+    # model's context, and the model asked for it in every design.
+    with pytest.raises(ToolError, match="A new design needs only design"):
+        tools.design_schema("all")
     with pytest.raises(ToolError, match="E_SCHEMA_PART"):
         tools.design_schema("everything")
     # Small enough to read once: it was 18,083 characters before the
@@ -684,15 +701,17 @@ def test_the_schema_tool_gives_the_shape(tools: DesignTools) -> None:
     # (with its net classes and maker's rules, 5,225) then moved to part
     # "board", leaving 18,875.
     # A design's rationale, which a review shows beside the drawing, 580.
-    assert len(json.dumps(schema)) < 19_500
+    # On 2026-11-08 each type became a line per field rather than JSON
+    # Schema, 18,925 to 12,304: a small model read it on every turn.
+    assert len(json.dumps(schema)) < 13_000
     assert "NetClass" not in json.dumps(schema)
     board = tools.design_schema("board")
-    assert {"NetClass", "FabRules", "Pour"} <= set(board["board"]["$defs"])
+    assert {"Board", "NetClass", "FabRules", "Pour"} <= set(board["board"])
     text = json.dumps(schema["design"])
-    assert '"title": "' not in text and "  " not in text
+    assert "$defs" not in text and "  " not in text
     # Nothing a field means was dropped with the padding.
     assert "Where the params came from" in text
-    assert schema["parameters"]["regulator"] == "text"
+    assert schema["parameters"]["regulator"].startswith("linear | switching")
 
 
 def test_every_tool_description_is_complete() -> None:
@@ -705,26 +724,28 @@ def test_every_tool_description_is_complete() -> None:
         for label in ("\nNeeds: ", "\nLimits: ", "\nNot for: "):
             assert label in tool.description
     # The write tools say when to stop.
-    assert "stop and tell the user" in TOOL_DOCS["apply_design"].limits
+    assert "stop and tell the user" in TOOL_DOCS["design"].limits
 
 
 def test_the_tool_listing_stays_lean() -> None:
-    # Every session that loads Kairo pays for the listing: it was 35,857
-    # characters before it was trimmed to about 18,400 (2026-10-27).
+    # Every session that loads Kairo pays for the listing: consolidating to
+    # 9 domain tools cut the write-tier wire size below 9,500 chars.
     settings = Settings((Path.cwd(),), Path.cwd() / "unused", tier="write")
     server = build_server(settings)
     listed: Any = asyncio.run(server.list_tools())
     wire = sum(
         len(tool.model_dump_json(by_alias=True, exclude_none=True)) for tool in listed
     )
-    assert wire < 19_500
+    assert wire < 9_500
     for tool in listed:
         text = json.dumps(tool.input_schema)
         assert '"title"' not in text and '{"type": "null"}' not in text, tool.name
         assert tool.output_schema is None, tool.name
     # Calls are still validated against the full schema.
     with pytest.raises(ToolError, match="valid string"):
-        asyncio.run(server.call_tool("find_part", {"kind": 3, "value": "1k"}))
+        asyncio.run(
+            server.call_tool("parts", {"action": "find", "kind": 3, "value": "1k"})
+        )
 
 
 def test_the_accuracy_report_says_what_a_simulation_would_rest_on(
@@ -761,3 +782,54 @@ def test_the_accuracy_report_says_what_a_simulation_would_rest_on(
     report = tools.accuracy_report(design)
     assert "no ground net" in report["simulation"]["unavailable"]
     assert "status" in report
+
+
+def test_a_reopened_design_tools_instance_recovers_persisted_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import kairo.build
+    from kairo.build import BuildResult
+    from kairo.verify.report import make_report
+
+    libraries = tmp_path / "libraries"
+    libraries.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    settings = Settings((root,), tmp_path / "cache", tier="write")
+    cli = KicadCli((sys.executable, str(FAKE), "silent"), temp_root=tmp_path)
+    index = make_index(libraries)
+
+    def build(design: Design, out_folder: Path, *_: Any, **kw: Any) -> BuildResult:
+        files = {
+            f"{design.design}.kicad_pro": "{}\n",
+            f"{design.design}.kicad_sch": "(kicad_sch)\n",
+            **kw["extra"],
+        }
+        report = kw["session"].write(files)
+        return BuildResult(
+            True,
+            make_report([], ["L0", "L1", "L2", "L3", "L4"]),
+            (),
+            None,
+            report.changes,
+        )
+
+    monkeypatch.setattr(kairo.build, "build_project", build)
+
+    first = DesignTools(Workspace(settings, cli=cli, index=index))
+    target = str(root / "ldo")
+    applied = first.apply_design(ldo(), target)
+    assert applied["written"] is True
+
+    # A fresh DesignTools instance (e.g. after backend idle shutdown) can still
+    # edit and undo the built project; an unbuilt folder still refuses.
+    second = DesignTools(Workspace(settings, cli=cli, index=index))
+    edited = second.edit_design(
+        target, [{"op": "set_param", "ref": "R1", "name": "value", "value": "2k2"}]
+    )
+    assert edited["written"] is True
+    undone = second.undo(target)
+    assert undone["undone"] is True and undone["design"] == "ldo_3v3"
+
+    with pytest.raises(ToolError, match="E_NO_SESSION"):
+        second.edit_design(str(root / "never_built"), [{"op": "remove", "ref": "R1"}])

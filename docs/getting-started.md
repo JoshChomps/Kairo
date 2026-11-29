@@ -83,9 +83,11 @@ claude mcp add kairo -- uv run --directory /path/to/Kairo kairo --allowed-root /
 ```
 
 To build the extension from a checkout: `uv run python
-packaging/mcpb/build.py --wheels <folder of wheels>` makes one that carries
-those wheels; with no `--wheels` it makes one that runs this checkout, on
-this computer only.
+packaging/mcpb/build.py --wheels <folder of wheels>` makes a portable
+bundle that carries those wheels; with no `--wheels` it builds the
+local `kairo-shim` launcher against this checkout's `.venv`, with
+optional `--lazy-tools` and `--idle-timeout` (default 600 s, or
+`KAIRO_IDLE_TIMEOUT_S`).
 
 ## Run
 
@@ -107,6 +109,7 @@ prints nothing, so it is not something to run by hand.
 | `--calls-per-ten-minutes N` | The most tool calls accepted in any ten minutes, 150 unless set. A model that passes it is told to stop and report to you. 0 turns the limit off, for a model that costs nothing to run. |
 | `--parts-catalogue FILE` | A parts catalogue built by `kairo.parts.catalogue`. Without it, `parts-catalogue.sqlite3` in the cache folder if there is one. |
 | `--cache-dir DIR` | Where the library index and drawings are kept. Without it, the `kairo` folder in `%LOCALAPPDATA%` on Windows, and `$XDG_CACHE_HOME/kairo` or `~/.cache/kairo` elsewhere. |
+| `--lazy-tools` | Start with only `kairo_start` registered and reveal the tier's full toolset via `notifications/tools/list_changed` when a circuit task starts. |
 
 ## Starting a design
 
@@ -114,22 +117,23 @@ Say what you want in your own words:
 
 > A 3.3 V rail from 5 V USB for a sensor that draws 120 mA
 
-The model then asks Kairo for its order of work (the `go` tool) and
-follows it: ask you for anything the request leaves out and never
-choose a value itself, take pins from the library and numbers from
-the calculations, check the design before writing it, open it in
-KiCad, and report every result that is not established. The steps
+Nothing needs typing first. The server gives every client Kairo's
+order of work in its instructions when it connects, and the model
+follows it, in the order a designer works: write down what the
+circuit must do and ask you for anything the request leaves out,
+never choosing a value itself; choose the topology; work out the
+values with the calculations; wire the circuit as a draft, with pins
+from the library; choose the parts and read their figures; check the
+whole design at its worst case before writing it; open it in KiCad;
+and report every result that is not established. The steps
 are Kairo's own and the same whichever model runs them; they name
-only the tools the server's tier offers.
+only the tools the server's tier offers. The steps for a board come
+with the board's schema, when a board is asked for.
 
-The same steps are a prompt named `go`, for clients that list a
-server's prompts: in Claude Code type `/mcp__kairo__go` and what
-you want; in Claude Desktop pick it from the menu beside the
-message box.
-
-The model is told to do this by the instructions the server gives
-every client, so a client that does not pass those on will not
-know it; the prompt works there.
+The full steps are also a prompt named `go`, for a client that does
+not pass a server's instructions on: in Claude Code type
+`/mcp__kairo__go` and what you want; in Claude Desktop pick it from
+the menu beside the message box.
 
 ## What the server can do so far
 
@@ -141,50 +145,25 @@ it. Start it with `--tier read` (the default), `--tier propose` or
 
 | Tool | What it gives |
 |---|---|
-| `list_projects` | The KiCad projects under the allowed roots |
-| `project_summary` | Sheets, part and net counts, power nets and the ERC status |
-| `read_schematic` | Parts or nets (one list per call), from KiCad's own netlist |
-| `trace_net` | Every pin on one net, with its type |
-| `find_symbol`, `find_footprint` | A search of the installed libraries |
-| `get_symbol_pins` | A symbol's exact pin names, numbers and types |
-| `run_erc` | KiCad's rule check, classified, errors first; only `clean` is a pass |
-| `render_schematic` | An SVG of every sheet, for judging readability |
-| `open_in_kicad` | Opens the project in the KiCad window, unless it is open already. KiCad 10 cannot be told to reload, so after a later change you revert or reopen the sheet |
-| `design_schema` | The exact shape of a design and of patch operations |
-| `fetch_datasheet` | Downloads a part's datasheet PDF once and keeps it for `read_datasheet` |
-| `read_datasheet` | The limit tables of a datasheet PDF, with minimum, typical and maximum kept apart |
-| `find_part` | Real resistors, capacitors, inductors and LEDs of one value, with part numbers, tolerances, ratings and stock; and regulators by output voltage |
-| `go` | Kairo's order of work for a design or a check, for the server's tier |
-| `server_info` | Which build is serving: version, commit, folder, whether its code changed on disk since it started (restart the client if so), whether the desktop extension lists this build's tools, and where kicad-cli, ngspice and Xyce were found |
-| `recent_calls` | This server's latest tool calls with their outcomes and refusal codes, and each tool's counts; the full log is `calls.jsonl` in the cache folder |
-| `accuracy_report` | Every tolerance with its source, and what to supply for each unverified result |
+| `project` | `list` (projects under allowed roots), `summary` (sheets, counts, power nets, portability, ERC status), `read` (parts or nets from KiCad's netlist), `trace_net` (every pin on one net), `erc` (KiCad's rule check, classified, errors first; only `clean` passes), `render` (SVG per sheet), `open` (opens the project in KiCad; KiCad 10 cannot reload automatically, so revert or reopen after later changes) |
+| `library` | `find_symbol` and `find_footprint` (search installed global libraries), `symbol_pins` (a symbol's exact pin names, numbers, types and fillable form), `schema` (the exact JSON/text shape of a design, patch operations or board) |
+| `parts` | `find` (real resistors, capacitors, inductors and LEDs of one value with tolerances, ratings and stock, plus regulators by output voltage), `fetch_datasheet` (downloads a maker's datasheet PDF once), `read_datasheet` (MIN/TYP/MAX limit tables with page numbers), `save` (on `propose` and `write` tiers, keeps a part's datasheet figures under its MPN) |
+| `server` | `info` (version, commit, folder, whether source changed on disk since startup, whether the desktop extension matches this build, and external programs found), `recent_calls` (latest tool calls, outcomes and refusal codes, plus counts; full log is `calls.jsonl` in the cache folder) |
 
 **Propose**: check and calculate. Nothing is written.
 
 | Tool | What it gives |
 |---|---|
-| `calc` | One calculation with a cited formula, its worst case and accuracy block |
-| `compare_options` | For each topology you name (linear, buck, boost, buck-boost, charge pump, divider), the figures that decide it at the worst end of the input range, and which requirements it fails; it chooses none |
-| `analyze_power_tree` | Each rail's current, each regulator's load, each requirement's result |
-| `plan_design` | A full check of a design: pins, structure, drawing, requirements |
-| `verify_design` | KiCad's netlist and rule check of a project this server built |
-| `check_schematic` | A schematic a person drew, read from KiCad's netlist and checked against the facts you state: each rail's current and each requirement's result |
-| `simulate_schematic` | Some parts of a schematic a person drew, run the same way: you name the parts, and state what a model needs |
-| `simulate` | A design run in ngspice and Xyce: the steady state, the response to a step, or a frequency sweep, with graphs |
-| `save_part` | Keeps a part's datasheet figures under its part number, for every later design that names it |
+| `calc` | `formula` (one calculation with a cited formula, worst case and accuracy block; `list` shows every calculation and its inputs), `compare_options` (heat, efficiency, headroom, ripple and part count per candidate topology at worst input, and which requirements fail; chooses none) |
+| `analyze` | `accuracy` (every tolerance, source and `to_resolve` line), `power_tree` (rail currents, regulator loads and requirement verdicts), `plan` (pins, structure, drawing and requirement checks without writing; `draft: true` checks wiring only), `verify` (KiCad netlist and rule check of a built project), `check_schematic` (a drawn schematic read from KiCad's netlist and checked against stated facts), `simulate` (ngspice and Xyce `op`, `dc`, `tran` or `ac` checks with graphs), `simulate_schematic` (simulate named parts of a drawn schematic) |
 
 **Write**: build and change projects.
 
 | Tool | What it does |
 |---|---|
-| `apply_design` | Builds a design into a project folder and checks it with KiCad |
-| `edit_design` | Changes a built project by patch operations and checks it again |
-| `review_project` | A built project's results, unverified items, parts with their reasons, and its drawing, in one answer and one page |
-| `set_value` | Changes one part's value in a schematic a person drew, touching nothing else, and has KiCad confirm it |
-| `edit_schematic` | Adds a part to, removes a part from, or moves a pin in a schematic a person drew, moving nothing that is there, and has KiCad confirm it |
-| `save_facts` | Keeps the facts you stated about a schematic you drew in its project, so they are not asked for again |
-| `make_board` | Places, pours and routes a built project's board, has KiCad check it, and writes the fab files when nothing blocks |
-| `undo` | Puts a project back as it was before the last write |
+| `design` | `apply` (builds a design into a project folder and checks it with KiCad), `edit` (changes a built project by patch operations and checks it again), `review` (built project summary, unverified items, parts with reasons, drawing and checklist), `undo` (restores the previous write) |
+| `schematic` | `set_value` (changes one part's value in a drawn schematic and has KiCad confirm nothing else moved), `edit` (`add_part`, `remove_part` or `reconnect` in a drawn KiCad 10 schematic, verified by KiCad), `save_facts` (keeps stated facts about a drawn schematic in its project) |
+| `board` | Places, pours and routes a built project's board, has KiCad check DRC against net classes and IPC-2221 spacing, and writes fab files when nothing blocks |
 
 A write that fails any check leaves the project as it was. A design whose
 requirement cannot be met is refused with the arithmetic. A project gets
@@ -213,10 +192,10 @@ whole:
 Kairo keeps the reasons with the project in `kairo/design-log.json`,
 written with the rest of the build, and checks none of them: no number
 is read from a reason, and no result rests on one. They are there so
-you can audit each choice. `edit_design` changes one with
+you can audit each choice. `design` (`edit`) changes one with
 `set_rationale`, and removing a part drops its reason.
 
-`review_project` puts everything to look at in one place: each
+`design` (`review`) puts everything to look at in one place: each
 requirement's result, the unverified ones with their `to_resolve`
 lines, the circuit in plain words, each part with its value and reason,
 the parts given none, the drawn sheet, and a checklist for the drawing.
@@ -255,9 +234,9 @@ changed answer starts the count afresh.
 
 ### Choosing real parts
 
-`find_part` searches a catalogue of real parts kept on your computer:
+`parts` (`find`) searches a catalogue of real parts kept on your computer:
 
-> find_part: a 10k resistor in 0603, 1% or better
+> parts find: a 10k resistor in 0603, 1% or better
 
 It answers with a short list: part number, LCSC number, tolerance,
 ratings and stock, with JLCPCB's basic and preferred parts first.
@@ -278,7 +257,11 @@ is reported and gives nothing.
 
 It finds regulators too, by what they must do:
 
-> find_part: a buck regulator for 5V out from 12V in, at least 1.5A
+> parts find: a buck regulator for 5V out from 12V in, at least 1.5A
+
+To source a BOM or a whole rail in one call, pass `queries` (1 to 25
+lookups in a single `parts find` call, each with `kind`, `value`, `ref`
+or `filters`).
 
 A regulator's listed figures are for choosing one. They are never
 filled into a design, because a listing does not say which figure
@@ -294,8 +277,14 @@ other chips. To get it, once (about 160 MB to download; Kairo keeps
 uv run python -m kairo.parts.catalogue fetch FOLDER
 ```
 
+Then build the SQLite catalogue into Kairo's cache folder (`%LOCALAPPDATA%/kairo/parts-catalogue.sqlite3` on Windows, or `~/.cache/kairo/parts-catalogue.sqlite3` on macOS and Linux):
+
 ```bash
+# Windows (PowerShell / cmd)
 uv run python -m kairo.parts.catalogue build FOLDER/cache.sqlite3 %LOCALAPPDATA%/kairo/parts-catalogue.sqlite3
+
+# macOS and Linux
+uv run python -m kairo.parts.catalogue build FOLDER/cache.sqlite3 ~/.cache/kairo/parts-catalogue.sqlite3
 ```
 
 Kairo finds it there by itself; `--parts-catalogue FILE` names another.
@@ -308,7 +297,7 @@ For a regulator or any other IC, put
 its datasheet PDF under a folder Kairo may read (or in the
 `datasheets` folder of Kairo's cache) and ask:
 
-> read_datasheet tps54202.pdf, search "feedback voltage"
+> parts read_datasheet tps54202.pdf, search "feedback voltage"
 
 Each row comes back with what is printed under MIN, TYP and MAX in
 its own column, the unit and the page. A figure under TYP is not a
@@ -322,8 +311,13 @@ This needs one extra package: `uv sync --extra datasheets`, or
 
 To read a chip's datasheet only once, have its figures saved:
 
-> save_part TPS54202, Texas Instruments, datasheet SLVSD26C revision C:
+> parts save TPS54202, Texas Instruments, datasheet SLVSD26C revision C:
 > i_limit 2.5A (page 5, a minimum), f_sw 390kHz (page 5, a minimum)
+
+`save` also accepts `pin_roles` (mapping datasheet pin numbers or names
+to `enable_high`, `enable_low`, `bootstrap`, `polarized_pos`, or
+`polarized_neg`) so polarity and enable/bootstrap checks work across
+vendor-specific pin names.
 
 Any design whose part gives `"mpn": "TPS54202"` then takes those
 figures where it states none, and so does a schematic you drew
@@ -335,7 +329,7 @@ changes a figure you have marked reviewed.
 
 ### Part numbers in a schematic you drew
 
-`check_schematic` reads a part's number from its fields: a maker's
+`analyze` (`check_schematic`) reads a part's number from its fields: a maker's
 number from a field named `MPN`, `Part_number`, `Manufacturer Part`
 or the like, or an LCSC number from a field with `LCSC` in its
 name. The part then takes its saved figures, or the catalogue's,
@@ -384,12 +378,13 @@ so, and the accuracy report lists it. Kairo never chooses the margin.
 
 ### Checking a schematic you drew
 
-`check_schematic` takes a project and, optionally, facts:
+`analyze` (`check_schematic`) takes a project and, optionally, facts:
 
 ```json
 {"nets": {"GND": {"role": "ground"},
           "+3V3": {"role": "power", "voltage": "3.3V"}},
  "components": {"U2": {"params": {"regulator": "linear", "i_q": "5mA"},
+                       "pin_roles": {"3": "enable_high"},
                        "source": "datasheet rev C, page 5"}},
  "loads": [{"net": "+3V3", "current": "120mA"}]}
 ```
@@ -402,7 +397,7 @@ supply, and the rail's total is then a lower bound.
 
 ### Changing a schematic you drew
 
-`set_value` changes one value. `edit_schematic` takes a list of
+`schematic` (`set_value`) changes one value. `schematic` (`edit`) takes a list of
 operations and makes them together or not at all:
 
 ```json
@@ -416,7 +411,7 @@ operations and makes them together or not at all:
 A new part goes in free space near the part named in `beside`, with
 a short wire and a label or power symbol on each pin; nothing you
 placed is moved. A removed part takes with it only the wires and
-labels that then lead nowhere. Nets are named as `read_schematic`
+labels that then lead nowhere. Nets are named as `project` (`read`)
 names them.
 
 A part of several units, such as a dual op amp, is added whole: each
@@ -439,7 +434,7 @@ to see the change.
 
 ### Kairo's review
 
-`analyze_power_tree` and `check_schematic` also return a review, by
+`analyze` (`power_tree` and `check_schematic`) also returns a review, by
 rules of Kairo's own, in two kinds:
 
 - a **fault** does not work as drawn, whoever drew it: an input alone
@@ -455,7 +450,7 @@ the doubt.
 
 ### Simulating a design
 
-`simulate` answers what a steady-state check cannot: how a rail comes up,
+`analyze` (`simulate`) answers what a steady-state check cannot: how a rail comes up,
 what plugging in a live supply does to the input, how long a filter takes
 to settle. It takes a design and a request:
 
@@ -505,7 +500,7 @@ to settle. It takes a design and a request:
   CSV and the netlist are saved in Kairo's cache folder, and the result
   says where. Nothing is written into the project.
 
-`simulate_schematic` does the same for part of a schematic you drew.
+`analyze` (`simulate_schematic`) does the same for part of a schematic you drew.
 A whole board cannot be simulated, because most chips have no model,
 so you name the parts that belong together (a regulator and its
 capacitors, a filter) and state in `facts` the ground net and, as

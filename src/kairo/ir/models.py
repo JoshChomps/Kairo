@@ -14,7 +14,7 @@ import difflib
 import json
 import re
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args
 
 from pydantic import (
     BaseModel,
@@ -22,7 +22,9 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    PrivateAttr,
     ValidationInfo,
+    WithJsonSchema,
     field_serializer,
     model_validator,
 )
@@ -128,6 +130,55 @@ RATIONALE_CHARS = 300
 RATIONALE_BASES = 6
 
 _PIN = re.compile(r"(?P<ref>[A-Za-z_#][A-Za-z0-9_]*)\.(?P<pin>.+)")
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_TOLERANCE_PARAMS = frozenset(
+    {
+        "tolerance",
+        "v_out_tolerance",
+        "v_ref_tolerance",
+        "v_f_tolerance",
+        "k_charge_tolerance",
+        "k_input_tolerance",
+    }
+)
+_STRICTLY_POSITIVE_PARAMS = frozenset(
+    {
+        "v_rating",
+        "p_rating",
+        "i_rating",
+        "i_sat",
+        "i_out_max",
+        "i_limit",
+        "f_sw",
+        "theta_ja",
+        "c_out_min",
+        "c_out_esr_max",
+        "esr_max",
+    }
+)
+_NON_NEGATIVE_PARAMS = frozenset(
+    {
+        "esr",
+        "esr_min",
+        "c_out_esr_min",
+        "v_dropout",
+        "i_q",
+        "i_adj",
+        "i_supply",
+        "v_f",
+        "v_clamp",
+        "i_f",
+    }
+)
 
 
 def quantity_field(unit: str | None) -> Any:
@@ -146,10 +197,16 @@ def quantity_field(unit: str | None) -> Any:
         except QuantityError as exc:
             raise ValueError(str(exc)) from exc
 
+    # The schema says what is read, text, and in which unit; pydantic would
+    # otherwise describe the Quantity object, which read refuses.
+    shape: dict[str, Any] = {"type": "string"}
+    if unit is not None:
+        shape["unit"] = unit
     return Annotated[
         Quantity,
         BeforeValidator(read),
         PlainSerializer(format_quantity, return_type=str),
+        WithJsonSchema(shape),
     ]
 
 
@@ -177,6 +234,16 @@ else:
     Percent = quantity_field("%")
     Celsius = quantity_field("degC")
     Millimetres = quantity_field("mm")
+
+
+#: What a part's ``pins`` give for a pin left open on purpose.
+NO_CONNECT = "no_connect"
+
+#: Supported datasheet-stated pin roles for structural checks.
+PinRole = Literal[
+    "enable_high", "enable_low", "bootstrap", "polarized_pos", "polarized_neg"
+]
+PIN_ROLES: tuple[str, ...] = get_args(PinRole)
 
 
 class _Strict(BaseModel):
@@ -223,6 +290,8 @@ class Net(_Strict):
                 self.voltage = Quantity((self.min.value + self.max.value) / 2, "V")
             elif not self.min.value <= self.voltage.value <= self.max.value:
                 raise ValueError("a net's voltage must lie between its min and max")
+        if self.tolerance is not None and not (0 <= self.tolerance.value < 100):
+            raise ValueError("a net's tolerance must be at least 0% and below 100%")
         # A draft settles the wiring before any figure is known.
         context = cast("object", info.context)
         draft = (
@@ -297,21 +366,23 @@ class Component(_Strict):
             its unit or, for a few, text. See `PARAMETERS`.
         source: Where the params came from: a datasheet reference, or
             ``user-stated``.
-        limits: The params whose stated value is the datasheet's limit
-            rather than a nominal value, each with which limit it is:
-            ``{"i_q": "max", "i_out_max": "min"}``. A check that needs
-            that side of the parameter takes it with no further
-            tolerance: the part is never past it. A plain list of names
-            is still read, but says only that each is some limit, and a
-            check cannot rely on a limit whose side it does not know.
-        pin_ratings: Absolute maximum ratings by pin name, each checked
-            against the range its net can reach (see `PinRating`).
+        limits: Params that are datasheet limits (``"max"`` or ``"min"``),
+            used directly with no extra tolerance.
+        pin_ratings: Absolute maximum ratings by pin name (`PinRating`).
+        pins: Pin-to-net map (or ``no_connect``), combined with connections.
+        pin_roles: Datasheet pin roles by pin name or number.
     """
 
-    # The library may be empty: a drawn board can hold a symbol whose
-    # library link is gone, and KiCad's netlist then names none.
-    lib_id: str = Field(pattern=r"^[^:\s]*:[^:\s]+$")
-    footprint: str | None = Field(default=None, pattern=r"^[^:\s]+:[^:\s]+$")
+    # The library may be empty (drawn board with a missing library link), and
+    # library or item names may hold internal spaces (such as Altium imports),
+    # while still forbidding extra colons, empty names or leading/trailing whitespace.
+    lib_id: str = Field(
+        pattern=r"^(?:[^:\s](?:[^:\r\n\t]*[^:\s])?)?:[^:\s](?:[^:\r\n\t]*[^:\s])?$"
+    )
+    footprint: str | None = Field(
+        default=None,
+        pattern=r"^[^:\s](?:[^:\r\n\t]*[^:\s])?:[^:\s](?:[^:\r\n\t]*[^:\s])?$",
+    )
     value: str | None = None
     unit: int = Field(default=1, ge=1)
     params: dict[str, Quantity | str] = Field(default_factory=dict[str, Quantity | str])
@@ -320,6 +391,8 @@ class Component(_Strict):
         default_factory=dict[str, Literal["max", "min"]]
     )
     pin_ratings: dict[str, PinRating] = Field(default_factory=dict[str, PinRating])
+    pins: dict[str, str] = Field(default_factory=dict[str, str])
+    pin_roles: dict[str, PinRole] = Field(default_factory=dict[str, PinRole])
 
     def limit_side(self, name: str) -> Literal["max", "min", "unstated"] | None:
         """Which datasheet limit a parameter's stated value is.
@@ -344,6 +417,17 @@ class Component(_Strict):
             raise ValueError(
                 f"limits names {', '.join(absent)}, which params does not give"
             )
+        for name, value in self.params.items():
+            if not isinstance(value, Quantity):
+                continue
+            if name in _TOLERANCE_PARAMS and not (0 <= value.value < 100):
+                raise ValueError(f"{name} must be at least 0% and below 100%")
+            elif name == "efficiency" and not (0 < value.value <= 100):
+                raise ValueError("efficiency must be above 0% and at most 100%")
+            elif name in _STRICTLY_POSITIVE_PARAMS and value.value <= 0:
+                raise ValueError(f"{name} must be above zero")
+            elif name in _NON_NEGATIVE_PARAMS and value.value < 0:
+                raise ValueError(f"{name} cannot be negative")
         return self
 
     @model_validator(mode="before")
@@ -445,6 +529,14 @@ class RailVoltage(_Strict):
     nominal: Volts
     tolerance: Percent
 
+    @model_validator(mode="after")
+    def _bounded_tolerance(self) -> RailVoltage:
+        if not (0 <= self.tolerance.value < 100):
+            raise ValueError(
+                "rail_voltage tolerance must be at least 0% and below 100%"
+            )
+        return self
+
 
 class MaxJunctionTemp(_Strict):
     """A part's junction stays at or below a limit.
@@ -474,6 +566,14 @@ class MaxComponentPower(_Strict):
     type: Literal["max_component_power"]
     component: str
     derating: Percent
+
+    @model_validator(mode="after")
+    def _bounded_derating(self) -> MaxComponentPower:
+        if not (0 < self.derating.value <= 100):
+            raise ValueError(
+                "max_component_power derating must be above 0% and at most 100%"
+            )
+        return self
 
 
 class MinAttenuation(_Strict):
@@ -645,6 +745,43 @@ Requirement = Annotated[
 ]
 
 
+def nested_requirement(given: object) -> dict[str, Any] | None:
+    """The flat form of a requirement written nested under its type's name.
+
+    Models write ``{"type": {"max_ripple": {"net": ...}}}`` or
+    ``{"max_ripple": {"net": ...}}``, and a list of the valid types
+    alone did not show them the shape (a run of 2026-11-08 sent the
+    same nesting five times).
+
+    Args:
+        given: One entry of a design's ``requirements``, as sent.
+
+    Returns:
+        The requirement as ``{"type": NAME, ...fields}``, or ``None`` if
+        it is not one requirement nested under a known type's name.
+    """
+    if not isinstance(given, dict):
+        return None
+    entry = cast("dict[str, Any]", given)
+    inner = entry.get("type", entry)
+    if not isinstance(inner, dict) or len(cast("dict[str, Any]", inner)) != 1:
+        return None
+    ((name, fields),) = cast("dict[str, Any]", inner).items()
+    if name not in requirement_types() or not isinstance(fields, dict):
+        return None
+    rest = {k: v for k, v in entry.items() if k != "type" and k != name}
+    return {"type": name, **cast("dict[str, Any]", fields), **rest}
+
+
+def requirement_types() -> frozenset[str]:
+    """The ``type`` of every requirement a design may state."""
+    union = get_args(Requirement)[0]
+    return frozenset(
+        get_args(cast("type[BaseModel]", cls).model_fields["type"].annotation)[0]
+        for cls in get_args(union)
+    )
+
+
 class Placement(_Strict):
     """Relative placement hints; never coordinates.
 
@@ -708,6 +845,17 @@ class Policy(_Strict):
     )
     theta_ja_margin: Percent | None = None
     prototype: bool = False
+
+    @model_validator(mode="after")
+    def _bounded_margins(self) -> Policy:
+        for kind, pct in self.default_margins.items():
+            if not (0 <= pct.value < 100):
+                raise ValueError(
+                    f"default_margins[{kind!r}] must be at least 0% and below 100%"
+                )
+        if self.theta_ja_margin is not None and self.theta_ja_margin.value < 0:
+            raise ValueError("theta_ja_margin cannot be negative")
+        return self
 
 
 class Sheet(_Strict):
@@ -907,7 +1055,8 @@ class Design(_Strict):
         kicad_version: The KiCad major version to write for.
         nets: Every net by name.
         components: Every part by reference.
-        connections: For each net, the pins on it as ``REF.PIN``.
+        connections: For each net, the pins on it as ``REF.PIN``. A part's
+            own ``pins`` are read into it.
         no_connect: Pins meant to be left open, as ``REF.PIN``. An open
             pin not listed here is reported as a fault.
         loads: Currents drawn by things outside the design.
@@ -930,7 +1079,7 @@ class Design(_Strict):
     kicad_version: Literal["9", "10"] = "10"
     nets: dict[str, Net]
     components: dict[str, Component]
-    connections: dict[str, list[str]]
+    connections: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
     no_connect: list[str] = Field(default_factory=list[str])
     loads: list[Load] = Field(default_factory=list[Load])
     requirements: list[Requirement] = Field(default_factory=list[Requirement])
@@ -941,10 +1090,84 @@ class Design(_Strict):
     title_block: TitleBlock = Field(default_factory=TitleBlock)
     board: Board | None = None
     rationale: dict[str, Rationale] = Field(default_factory=dict[str, Rationale])
+    # Each connections entry that was keyed by a pin and read the other way
+    # round, with the nets it listed, so the reply can say what was read.
+    _turned: dict[str, list[str]] = PrivateAttr(default_factory=dict[str, list[str]])
+
+    @property
+    def turned(self) -> dict[str, list[str]]:
+        """Connections written as a pin's nets and read as each net's pin.
+
+        Returns:
+            Each such pin, as written, with the nets it was put on.
+        """
+        return dict(self._turned)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_part_pins(cls, data: Any) -> Any:
+        """Read each part's ``pins`` into ``connections`` and ``no_connect``.
+
+        A pin left blank is refused rather than taken as open: the form
+        ``get_symbol_pins`` gives has every pin blank, and a blank one is a
+        pin not yet thought about, which ``no_connect`` must say outright.
+        """
+        if not isinstance(data, dict):
+            return data
+        data = dict(cast("dict[str, object]", data))
+        parts = data.get("components")
+        if not isinstance(parts, dict):
+            return data
+        connections = {
+            net: list(cast("list[str]", pins))
+            for net, pins in cast(
+                "dict[str, object]", data.get("connections") or {}
+            ).items()
+            if isinstance(pins, list)
+        }
+        open_pins = list(cast("list[str]", data.get("no_connect") or []))
+        blank: list[str] = []
+        moved = False
+        read: dict[str, object] = {}
+        for ref, given in cast("dict[str, object]", parts).items():
+            if not isinstance(given, dict):
+                read[ref] = given
+                continue
+            part = dict(cast("dict[str, object]", given))
+            if not isinstance(part.get("pins"), dict):
+                read[ref] = given
+                continue
+            for pin, net in cast("dict[str, object]", part.pop("pins")).items():
+                written = f"{ref}.{pin}"
+                if not isinstance(net, str) or not net.strip():
+                    blank.append(written)
+                elif net.strip().lower() == NO_CONNECT:
+                    open_pins.append(written)
+                else:
+                    connections.setdefault(net.strip(), []).append(written)
+            read[ref] = part
+            moved = True
+        if blank:
+            raise ValueError(
+                f"{', '.join(blank)} {'has' if len(blank) == 1 else 'have'} no "
+                f'net: give each the net it is on, or "{NO_CONNECT}" to leave '
+                "it open"
+            )
+        if not moved:
+            return data
+        data["components"] = read
+        data["connections"] = connections
+        data["no_connect"] = open_pins
+        return data
 
     @model_validator(mode="after")
     def _names_agree(self) -> Design:
+        self._turn_pin_keyed()
         problems: list[str] = []
+        if self.design.upper() in _WINDOWS_RESERVED:
+            problems.append(
+                f"design name {self.design!r} is a reserved Windows device name"
+            )
         seen: dict[str, str] = {}
         for net, pins in self.connections.items():
             backwards = self._pin_to_nets(net, pins)
@@ -962,12 +1185,16 @@ class Design(_Strict):
                 if pin in seen:
                     problems.append(f"{pin} is on both {seen[pin]} and {net}")
                 seen[pin] = net
+        seen_open: set[str] = set()
         for pin in self.no_connect:
             ref, _ = split_pin(pin, self.components)
             if ref not in self.components:
                 problems.append(
                     f"no_connect: {pin} names part {ref!r}, which is not one"
                 )
+            if pin in seen_open:
+                problems.append(f"no_connect lists {pin} more than once")
+            seen_open.add(pin)
         for load in self.loads:
             if load.net not in self.nets:
                 problems.append(f"a load names net {load.net!r}, which nets does not")
@@ -1059,23 +1286,39 @@ class Design(_Strict):
                 seen[net] = c.name
         return problems
 
+    def _turn_pin_keyed(self) -> None:
+        """Read an entry keyed by a pin and listing only nets as that pin on each.
+
+        ``"D1.2": ["GND"]`` says the same join as ``"GND": [..., "D1.2"]``;
+        nothing is guessed, since the key is one of the design's pins and
+        every name listed is a declared net. The checks that follow then
+        see the join as if written the usual way, a pin listed twice
+        included. An entry listing anything else is left for
+        `_pin_to_nets` to refuse.
+        """
+        for key, listed in list(self.connections.items()):
+            if key in self.nets or not listed or not self._is_pin(key):
+                continue
+            if not all(name in self.nets for name in listed):
+                continue
+            del self.connections[key]
+            for net in listed:
+                pins = self.connections.setdefault(net, [])
+                if key not in pins:
+                    pins.append(key)
+            self._turned[key] = list(listed)
+
     def _pin_to_nets(self, key: str, listed: list[str]) -> str:
         """What to write instead, where a connection is keyed by a pin.
 
-        ``connections`` lists each net's pins. An entry keyed by one of the
-        design's pins and listing only its nets is the same join written the
-        other way round, so the message gives the line it should be. One
-        listing only pins joins them with no net between, so the message
-        names a net for them. A list of pins and nets mixed is not guessed at.
+        ``connections`` lists each net's pins. An entry keyed by a pin and
+        listing only nets has already been read the other way round
+        (`_turn_pin_keyed`). One listing only pins joins them with no net
+        between, so the message names a net for them. A list of pins and
+        nets mixed is not guessed at.
         """
         if key in self.nets or not listed or not self._is_pin(key):
             return ""
-        if all(n in self.nets for n in listed):
-            lines = ", ".join(f'"{net}": [..., "{key}"]' for net in listed)
-            return (
-                f"connections lists each net's pins, not each pin's nets: write "
-                f'"{key}": {json.dumps(listed)} as {lines}'
-            )
         if all(self._is_pin(p) for p in listed):
             name = key.replace(".", "_")
             while name in self.nets:
@@ -1121,6 +1364,10 @@ class Design(_Strict):
             if not _SHEET_NAME.fullmatch(name):
                 problems.append(
                     f"sheet name {name!r} must be lower case letters, digits, _ or -"
+                )
+            if name.upper() in _WINDOWS_RESERVED:
+                problems.append(
+                    f"sheet name {name!r} is a reserved Windows device name"
                 )
             for block in sheet.blocks:
                 if block not in self.blocks:

@@ -611,6 +611,116 @@ class _Frame:
         return Box(x, y - _TITLE_SIZE * 1.2, x + len(self.title) * _TITLE_SIZE, y)
 
 
+def _frame_edges(box: Box) -> tuple[Box, Box, Box, Box]:
+    """Return thin boxes along the four sides of a section box."""
+    return (
+        Box(box.left, box.top, box.right, box.top),
+        Box(box.left, box.bottom, box.right, box.bottom),
+        Box(box.left, box.top, box.left, box.bottom),
+        Box(box.right, box.top, box.right, box.bottom),
+    )
+
+
+def _passive_flags(
+    grounded: Grounded, endings: dict[tuple[str, str], _Ending]
+) -> dict[tuple[str, str], _Ending]:
+    """Move wired-sheet power flags from multi-pin ICs onto a companion 2-pin part."""
+    design = grounded.design
+    block_of = {ref: name for name, refs in design.blocks.items() for ref in refs}
+    by_group: dict[tuple[str, str, str], list[GroundedPin]] = {}
+    for pin in grounded.pins:
+        key = (pin.ref, pin.pin.number)
+        by_group.setdefault(
+            (block_of.get(pin.ref, ""), pin.net, endings[key].symbol), []
+        ).append(pin)
+    out = dict(endings)
+    for pin in grounded.pins:
+        key = (pin.ref, pin.pin.number)
+        ending = out[key]
+        if not ending.flag or _pin_count(grounded, pin.ref) <= 2:
+            continue
+        siblings = by_group.get((block_of.get(pin.ref, ""), pin.net, ending.symbol), ())
+        candidates = [
+            other
+            for other in siblings
+            if other is not pin
+            and not out[(other.ref, other.pin.number)].flag
+            and _pin_count(grounded, other.ref) == 2
+            and _room(grounded, other) >= 5.0
+        ]
+        if not candidates:
+            continue
+        target = candidates[0]
+        target_key = (target.ref, target.pin.number)
+        out[key] = dataclasses.replace(ending, flag=False)
+        out[target_key] = dataclasses.replace(out[target_key], flag=True)
+    return out
+
+
+def _hemmed_horizontal_powers(grounded: Grounded) -> set[str]:
+    """Power-symbol keys on horizontal IC pins hemmed closely above and below."""
+    guarded: set[str] = set()
+    for pin in grounded.pins:
+        if pin.pin.angle % 180 != 0:
+            continue
+        same_side = [
+            other.pin
+            for other in grounded.pins
+            if other.ref == pin.ref
+            and other.pin.number != pin.pin.number
+            and other.pin.angle == pin.pin.angle
+            and other.pin.x == pin.pin.x
+        ]
+        above = any(0 < (other.y - pin.pin.y) <= 2 * _PITCH for other in same_side)
+        below = any(0 < (pin.pin.y - other.y) <= 2 * _PITCH for other in same_side)
+        if above and below:
+            guarded.add(f"{pin.ref}.{pin.pin.number}/power")
+    return guarded
+
+
+_INPUT_BLOCKS = frozenset(
+    {"input", "power_in", "in", "supply_in", "bus", "usb", "connector"}
+)
+_POWER_BLOCKS = frozenset(
+    {
+        "regulator",
+        "power",
+        "supply",
+        "charger",
+        "buck",
+        "boost",
+        "ldo",
+        "reservoir",
+        "protection",
+    }
+)
+_OUTPUT_BLOCKS = frozenset({"indicator", "output", "out", "load", "led", "status"})
+
+
+def _block_order(grounded: Grounded) -> list[str]:
+    """Return blocks in reading order, inferring signal flow if unsorted."""
+    design = grounded.design
+    order = list(design.placement.order)
+    rest = [block for block in design.blocks if block not in order]
+    if not order and len(rest) > 1 and rest == sorted(rest):
+
+        def rank(block: str) -> int:
+            name = block.lower()
+            if name in _INPUT_BLOCKS or name.startswith(("input", "in_")):
+                return 0
+            refs = design.blocks[block]
+            if name in _POWER_BLOCKS or any(
+                "regulator" in design.components[r].params for r in refs
+            ):
+                return 1
+            if name in _OUTPUT_BLOCKS or name.startswith(("output", "out_")):
+                return 3
+            return 2
+
+        rest.sort(key=rank)
+    return order + rest
+
+
 def _geometry(
     grounded: Grounded,
     libraries: Libraries,
@@ -621,6 +731,7 @@ def _geometry(
     """Place the parts and work out every wire, label and power symbol."""
     frames: tuple[_Frame, ...] = ()
     if style == "wired":
+        endings = _passive_flags(grounded, endings)
         placements, paper, frames = _arrange(grounded, libraries, endings, spread)
     else:
         placements, paper = _place(grounded, libraries, endings, spread)
@@ -752,17 +863,46 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
         board.block(placed_box(placement, symbol_box(symbol, part.unit)))
         for _, box in pin_text_boxes(symbol, placement, part.unit):
             board.block(box)
+    step_of = {
+        f"{stub.tag}/power": stub.path.step
+        for stub in geometry.stubs
+        if stub.ending.symbol
+    }
+    outward_guards = _hemmed_horizontal_powers(grounded)
     for power in geometry.powers:
         body = symbol_box(libraries.embedded(power.lib_id))
         # The body alone: grown by a step, a symbol turned along a
         # connector's stub covered the next pin's row, and its wire had no
         # way out.
-        board.block(placed_box(Placement(*power.at, power.turn), body))
+        placed = placed_box(Placement(*power.at, power.turn), body)
+        board.block(placed)
+        if power.key in outward_guards:
+            step = step_of.get(power.key)
+            if step == (-1, 0):
+                board.block(
+                    Box(
+                        placed.left - 3 * GRID,
+                        placed.top,
+                        placed.right,
+                        placed.bottom,
+                    )
+                )
+            elif step == (1, 0):
+                board.block(
+                    Box(
+                        placed.left,
+                        placed.top,
+                        placed.right + 3 * GRID,
+                        placed.bottom,
+                    )
+                )
     for mark in geometry.open_pins:
         x, y = to_sheet(geometry.placements[mark.ref], mark.pin.x, mark.pin.y)
         board.block(Box(x - _MARK, y - _MARK, x + _MARK, y + _MARK))
     for frame in geometry.frames:
         board.block(frame.title_box)
+        for edge in _frame_edges(frame.box):
+            board.block(edge)
 
     # Every net that would end in labels is joined where it can be: a
     # supply with no power symbol of its name as much as a signal, since a
@@ -802,15 +942,20 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     # blocks, which then share the net through their labels.
     whole: list[list[_Stub]] = []
     split: list[list[_Stub]] = []
-    for stubs in signal.values():
-        if len(stubs) >= 2:
-            if _span(stubs) <= _JOIN_SPAN:
-                whole.append(stubs)
-                continue
-            for group in _bridged(stubs, block_of):
-                blocks = {block_of.get(s.tag.rsplit(".", 1)[0], "") for s in group}
-                if len(group) >= 2:
-                    (split if len(blocks) == 1 else whole).append(group)
+    if len(geometry.frames) > 1:
+        for stubs in signal.values():
+            if len(stubs) >= 2:
+                split += by_block(stubs)
+    else:
+        for stubs in signal.values():
+            if len(stubs) >= 2:
+                if _span(stubs) <= _JOIN_SPAN:
+                    whole.append(stubs)
+                    continue
+                for group in _bridged(stubs, block_of):
+                    blocks = {block_of.get(s.tag.rsplit(".", 1)[0], "") for s in group}
+                    if len(group) >= 2:
+                        (split if len(blocks) == 1 else whole).append(group)
     attempts: list[tuple[list[_Stub], Route | None]] = []
     for stubs, route in _join(board, whole):
         parts = by_block(stubs) if route is None else []
@@ -1009,6 +1154,9 @@ def _obstacles(
     for mark in geometry.open_pins:
         x, y = to_sheet(geometry.placements[mark.ref], mark.pin.x, mark.pin.y)
         boxes.append(Box(x - _MARK, y - _MARK, x + _MARK, y + _MARK))
+    for frame in geometry.frames:
+        boxes.append(frame.title_box)
+        boxes += _frame_edges(frame.box)
     return boxes
 
 
@@ -1045,7 +1193,7 @@ def _label_on(
         runs.append(
             ((high[0] - low[0]) if across else (high[1] - low[1]), across, low, high)
         )
-    runs.sort(key=lambda run: (-run[0], not run[1]))
+    runs.sort(key=lambda run: (not run[1], -run[0]))
     for strict in (True, False):
         for length, across, low, high in runs:
             for k in range(1, round(length / GRID)):
@@ -1204,6 +1352,8 @@ class _Ending:
             turned to point along its stub instead.
         bridged: Whether the stub runs on to a neighbouring pin's stub
             and shares its label (`_shared_labels`).
+        stagger: How much longer the stub is, in mm, so its label starts
+            past the label of the pin one pitch before it (`_staggered`).
     """
 
     net: str
@@ -1213,6 +1363,7 @@ class _Ending:
     crowded: bool = False
     turn: Rotation = 0
     bridged: bool = False
+    stagger: float = 0.0
 
     @property
     def labelled(self) -> bool:
@@ -1294,7 +1445,53 @@ def _endings(
                 crowded,
                 turn,
             )
-    return endings
+    return _staggered(grounded, endings)
+
+
+def _staggered(
+    grounded: Grounded, endings: dict[tuple[str, str], _Ending]
+) -> dict[tuple[str, str], _Ending]:
+    """Move a label out along its stub where it would cover its neighbour's.
+
+    A local label stands on its wire's line, to one side of it, but a
+    global label is centred on its line and reaches more than half a pin
+    pitch to either side. Beside another net's label one pitch away, the
+    two cover each other (a regulator's SW pin's global VOUT over its FB
+    pin's label). Of two such neighbours on one side of a part, the
+    second's stub is made longer by the first's label and a grid step, so
+    its label starts past the first's end. A pin already moved out leaves
+    its next neighbour where it is, so a row alternates near and far.
+    Which side a local label stands on turns with the part, so either
+    order is moved. Neighbours on one net share a label instead
+    (`_shared_labels`).
+    """
+    out = dict(endings)
+    sides: dict[tuple[str, float, float], list[GroundedPin]] = {}
+    for pin in grounded.pins:
+        ending = out[(pin.ref, pin.pin.number)]
+        if ending.symbol:
+            continue
+        # A side pin's row runs up the part, a top or bottom pin's across.
+        line = pin.pin.x if pin.pin.angle % 180 == 0 else pin.pin.y
+        sides.setdefault((pin.ref, pin.pin.angle, line), []).append(pin)
+    for row in sides.values():
+        row.sort(key=lambda p: p.pin.y if p.pin.angle % 180 == 0 else p.pin.x)
+        for before, after in itertools.pairwise(row):
+            first = out[(before.ref, before.pin.number)]
+            second = out[(after.ref, after.pin.number)]
+            apart = abs(after.pin.x - before.pin.x) + abs(after.pin.y - before.pin.y)
+            if (
+                apart > _PITCH
+                or first.net == second.net
+                or first.stagger
+                or not (first.is_global or second.is_global)
+            ):
+                continue
+            length = len(first.net) * _CHARACTER + (2 * GRID if first.is_global else 0)
+            out[(after.ref, after.pin.number)] = dataclasses.replace(
+                second, stagger=_snap_up(length + GRID)
+            )
+    return out
 
 
 def _neighbours(grounded: Grounded, pin: GroundedPin) -> list[Pin]:
@@ -1389,7 +1586,7 @@ def _path(placement: Placement, grounded_pin: GroundedPin, ending: _Ending) -> _
             round(start[1] + step[1] * distance, 4),
         )
 
-    reach = _STUB + _CROWDED_STUB if ending.crowded else _STUB
+    reach = (_STUB + _CROWDED_STUB if ending.crowded else _STUB) + ending.stagger
     if ending.flag:
         return _Path((start, along(reach), along(reach + _FLAG_STUB)), step)
     return _Path((start, along(reach)), step)
@@ -1588,8 +1785,7 @@ def _place(
     with its support parts beside the pins they serve (`_items`).
     """
     design = grounded.design
-    order = list(design.placement.order)
-    order += [block for block in design.blocks if block not in order]
+    order = _block_order(grounded)
     columns = [list(design.blocks[block]) for block in order]
     placed = {ref for column in columns for ref in column}
     rest = [ref for ref in design.components if ref not in placed]
@@ -1649,8 +1845,7 @@ def _arrange(
     no room.
     """
     design = grounded.design
-    order = list(design.placement.order)
-    order += [block for block in design.blocks if block not in order]
+    order = _block_order(grounded)
     groups = [(name, list(design.blocks[name])) for name in order]
     placed = {ref for _, refs in groups for ref in refs}
     rest = [ref for ref in design.components if ref not in placed]
@@ -1663,18 +1858,20 @@ def _arrange(
         pins_by_ref.setdefault(pin.ref, []).append(pin)
     # A net joined by wire within a block: one that ends in labels and has
     # another pin in the same block.
-    in_block: dict[tuple[str, str], int] = {}
-    # Each wired group keeps one label, on its wires or failing that on its
-    # first pin's stub, and a flagged pin keeps its stub and label whatever
-    # happens: those pins keep room for their label.
-    labelled: set[tuple[str, str]] = set()
+    in_block: dict[tuple[str, str], list[GroundedPin]] = {}
     for pin in grounded.pins:
         ending = endings[(pin.ref, pin.pin.number)]
         if not ending.symbol:
             key = (block_of[pin.ref], pin.net)
-            if key not in in_block or ending.flag:
-                labelled.add((pin.ref, pin.pin.number))
-            in_block[key] = in_block.get(key, 0) + 1
+            in_block.setdefault(key, []).append(pin)
+    # Each wired group keeps one label, preferring a power-flagged pin if it
+    # has one so at most one pin reserves label room per block and net.
+    labelled: set[tuple[str, str]] = set()
+    for group in in_block.values():
+        chosen = next(
+            (p for p in group if endings[(p.ref, p.pin.number)].flag), group[0]
+        )
+        labelled.add((chosen.ref, chosen.pin.number))
 
     def part_of(ref: str) -> str:
         return design.components[ref].lib_id
@@ -1686,7 +1883,7 @@ def _arrange(
         wired = frozenset(
             pin.net
             for pin in pins_by_ref.get(ref, [])
-            if in_block.get((block_of[ref], pin.net), 0) >= 2
+            if len(in_block.get((block_of[ref], pin.net), ())) >= 2
             and (ref, pin.pin.number) not in labelled
         )
         turns: tuple[Rotation, ...] = (

@@ -195,6 +195,26 @@ def test_undo_does_not_discard_an_edit_made_since(tmp_path: Path) -> None:
     assert (tmp_path / "s.kicad_sch").read_text(encoding="utf-8") == "(edited in KiCad)"
 
 
+def test_undo_works_across_a_reopened_session(tmp_path: Path) -> None:
+    first = Session(tmp_path)
+    first.write({"s.kicad_sch": "(v1)"})
+    first.write({"s.kicad_sch": "(v2)", "extra.kicad_sch": "(x)"})
+
+    reopened = Session(tmp_path)
+    assert reopened.can_undo
+    assert sorted(p.name for p in reopened.undo()) == ["extra.kicad_sch", "s.kicad_sch"]
+    assert (tmp_path / "s.kicad_sch").read_text(encoding="utf-8") == "(v1)"
+    assert not (tmp_path / "extra.kicad_sch").exists()
+
+    (tmp_path / "s.kicad_sch").write_text("(edited externally)", encoding="utf-8")
+    third = Session(tmp_path)
+    with pytest.raises(TransactionError, match="E_FILE_CHANGED"):
+        third.undo()
+    assert (tmp_path / "s.kicad_sch").read_text(encoding="utf-8") == (
+        "(edited externally)"
+    )
+
+
 def test_a_name_that_leaves_the_project_is_refused(tmp_path: Path) -> None:
     session = Session(tmp_path / "project")
     for name in ("../escape.kicad_sch", "", "."):

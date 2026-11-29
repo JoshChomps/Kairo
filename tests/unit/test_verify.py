@@ -104,10 +104,44 @@ def add_gate(d: dict[str, Any]) -> None:
             "E_NO_CONNECT_CONNECTED",
             ("D1", "A", "LED_A"),
         ),
+        (
+            lambda d: (
+                d["connections"]["+3V3"].remove("U1.VO"),
+                d["connections"]["GND"].append("U1.VO"),
+            ),
+            "E_OUTPUT_SHORTED_TO_GROUND",
+            ("U1", "VO", "GND"),
+        ),
+        (
+            lambda d: (
+                d["connections"]["LED_A"].remove("R1.2"),
+                d["connections"]["+3V3"].remove("R1.1"),
+                d["connections"]["VIN_5V"].append("R1.1"),
+                d["connections"]["GND"].append("R1.2"),
+                d["components"]["R1"].update(value="0"),
+                d.setdefault("no_connect", []).append("D1.A"),
+            ),
+            "E_RAIL_SHORTED_TO_GROUND",
+            ("R1", None, "VIN_5V"),
+        ),
+        (
+            lambda d: (
+                d["components"].update(
+                    D2={"lib_id": "Device:D_Schottky", "params": {"v_f": "0.3V"}}
+                ),
+                d["connections"]["VIN_5V"].append("D2.A"),
+                d["connections"]["GND"].append("D2.K"),
+            ),
+            "E_RAIL_SHORTED_TO_GROUND",
+            ("D2", "A", "VIN_5V"),
+        ),
     ],
 )
 def test_each_seeded_structure_fault_is_found_at_l2_with_its_place(
-    index: LibraryIndex, change: Any, code: str, where: tuple[str, str, str | None]
+    index: LibraryIndex,
+    change: Any,
+    code: str,
+    where: tuple[str, str | None, str | None],
 ) -> None:
     found = [f for f in structure(index, change) if f.code == code]
     assert len(found) == 1, [f.code for f in structure(index, change)]
@@ -247,6 +281,30 @@ def test_each_seeded_drawing_fault_is_found(
     assert any(says in f.message for f in findings)
 
 
+@pytest.mark.parametrize("style", ["labels", "wired"])
+def test_a_global_label_beside_another_pins_label_is_moved_clear(
+    index: LibraryIndex, style: Any
+) -> None:
+    # A model's buck drew its SW pin's global VOUT over the FB label one
+    # pin pitch away: a global label is centred on its line, and reaches
+    # more than half a pitch to either side of it.
+    design = Design.model_validate(
+        {
+            "design": "beside",
+            "nets": {
+                "VOUT": {"role": "power", "voltage": "5V"},
+                "FB": {"role": "signal"},
+            },
+            "components": {"J1": {"lib_id": "Device:Conn"}},
+            "connections": {"VOUT": ["J1.Pin_1"], "FB": ["J1.Pin_2"]},
+        }
+    )
+    written = write_schematic(ground(design, index), index, style=style)
+    assert [f.message for f in check_layout(written.drawing)] == []
+    labels = [t for t in written.drawing.texts if t.name == "label"]
+    assert sorted(t.owner for t in labels) == ["FB", "VOUT"]
+
+
 def test_the_writers_own_drawing_passes_its_checks(index: LibraryIndex) -> None:
     written = write_schematic(ground(Design.model_validate(ldo()), index), index)
     assert check_layout(written.drawing) == []
@@ -328,3 +386,153 @@ def test_a_structure_fault_stops_the_build_before_anything_is_drawn(
     assert result.report.reached == ("L1", "L2")
     assert [f.code for f in result.findings] == ["E_POWER_PIN_UNCONNECTED"]
     assert not (tmp_path / "p").exists()
+
+
+def test_a_reverse_polarized_capacitor_is_found_at_l2(tmp_path: Path) -> None:
+    from minilib import HEADER, part, pin
+
+    from kairo.library import Library
+
+    c_pol = part(
+        "C_Polarized",
+        "C",
+        pin("passive", 0, 3.81, 270, "1", "1") + pin("passive", 0, -3.81, 90, "2", "2"),
+    )
+    sym = tmp_path / "Pol.kicad_sym"
+    sym.write_text(f"(kicad_symbol_lib {HEADER} {c_pol})", encoding="utf-8")
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    idx = make_index(lib_dir)
+    idx.update([Library("symbol", "Device", sym)], workers=1)
+    try:
+        design = Design.model_validate(
+            {
+                "design": "cpol",
+                "nets": {
+                    "VIN": {"role": "power", "voltage": "5V"},
+                    "VM12": {"role": "power", "voltage": "-12V"},
+                    "GND": {"role": "ground"},
+                },
+                "components": {
+                    "C1": {"lib_id": "Device:C_Polarized", "value": "10uF"},
+                    "C2": {"lib_id": "Device:C_Polarized", "value": "10uF"},
+                },
+                "connections": {
+                    "VIN": ["C1.2"],
+                    "VM12": ["C2.1"],
+                    "GND": ["C1.1", "C2.2"],
+                },
+            }
+        )
+        found = check_structure(ground(design, idx))
+        assert [f.code for f in found if f.code == "E_CAPACITOR_REVERSED"] == [
+            "E_CAPACITOR_REVERSED",
+            "E_CAPACITOR_REVERSED",
+        ]
+    finally:
+        idx.close()
+
+
+def test_pin_roles_and_hv_spacing_check(tmp_path: Path) -> None:
+    from minilib import HEADER
+
+    from kairo.library import Library
+    from kairo.parts import Part, PartStore
+    from kairo.parts.fill import fill_from_store
+    from kairo.parts.store import PinRole
+    from kairo.verify.review import review_design
+
+    fx = "(effects (font (size 1.27 1.27)))"
+    ctrl = (
+        '(symbol "CTRL" (in_bom yes) (on_board yes)'
+        f' (property "Reference" "U" (at 0 0 0) {fx})'
+        f' (property "Value" "CTRL" (at 0 0 0) {fx})'
+        ' (symbol "CTRL_1_1"'
+        "  (pin power_in line (at 0 0 0) (length 2.54)"
+        f'   (name "VIN" {fx}) (number "1" {fx}))'
+        "  (pin power_in line (at 0 -2.54 0) (length 2.54)"
+        f'   (name "GND" {fx}) (number "2" {fx}))'
+        "  (pin input line (at 0 -5.08 0) (length 2.54)"
+        f'   (name "EN" {fx}) (number "3" {fx}))'
+        "  (pin input line (at 0 -7.62 0) (length 2.54)"
+        f'   (name "~{{SHDN}}" {fx}) (number "4" {fx}))'
+        "  (pin passive line (at 0 -10.16 0) (length 2.54)"
+        f'   (name "BOOT" {fx}) (number "5" {fx}))'
+        "  (pin output line (at 0 -12.7 0) (length 2.54)"
+        f'   (name "SW" {fx}) (number "6" {fx}))))'
+    )
+    cap = (
+        '(symbol "C_CUSTOM" (in_bom yes) (on_board yes)'
+        f' (property "Reference" "C" (at 0 0 0) {fx})'
+        f' (property "Value" "C_CUSTOM" (at 0 0 0) {fx})'
+        ' (symbol "C_CUSTOM_1_1"'
+        "  (pin passive line (at 0 2.54 270) (length 2.54)"
+        f'   (name "POS" {fx}) (number "A" {fx}))'
+        "  (pin passive line (at 0 -2.54 90) (length 2.54)"
+        f'   (name "NEG" {fx}) (number "B" {fx}))))'
+    )
+    sym = tmp_path / "Custom.kicad_sym"
+    sym.write_text(f"(kicad_symbol_lib {HEADER} {ctrl} {cap})", encoding="utf-8")
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    idx = make_index(lib_dir)
+    idx.update([Library("symbol", "Custom", sym)], workers=1)
+    try:
+        store = PartStore(tmp_path / "parts")
+        roles: dict[str, PinRole] = {
+            "EN": "enable_high",
+            "SHDN": "enable_low",
+            "BOOT": "bootstrap",
+        }
+        store.put(Part(mpn="HV-CTRL-1", manufacturer="Acme", pin_roles=roles))
+        raw = {
+            "design": "hv_ctrl",
+            "nets": {
+                "VHV": {"role": "power", "voltage": "80V"},
+                "V12": {"role": "power", "voltage": "12V"},
+                "GND": {"role": "ground"},
+                "BOOT_NET": {"role": "signal"},
+                "SW_NET": {"role": "signal"},
+            },
+            "components": {
+                "U1": {
+                    "lib_id": "Custom:CTRL",
+                    "params": {"mpn": "HV-CTRL-1"},
+                },
+                "C_POL": {
+                    "lib_id": "Custom:C_CUSTOM",
+                    "value": "10uF",
+                    "pin_roles": {"POS": "polarized_pos", "NEG": "polarized_neg"},
+                },
+                "R1": {"lib_id": "Custom:C_CUSTOM", "value": "10k"},
+            },
+            "connections": {
+                "VHV": ["U1.VIN", "C_POL.NEG"],
+                "V12": ["U1.SHDN", "C_POL.POS"],
+                "GND": ["U1.GND", "U1.EN"],
+                "BOOT_NET": ["U1.BOOT", "R1.POS"],
+                "SW_NET": ["U1.SW", "R1.NEG"],
+            },
+            "board": {"width": "40mm", "height": "40mm"},
+        }
+        filled, _ = fill_from_store(raw, store)
+        grounded = ground(Design.model_validate(filled), idx)
+        findings = check_structure(grounded)
+        role_errs = [f for f in findings if f.code == "E_PIN_ROLE_VIOLATION"]
+        assert len(role_errs) == 3
+        assert any(f.where.pin == "EN" for f in role_errs)
+        assert any(f.where.pin == "~{SHDN}" for f in role_errs)
+        assert any(f.where.pin == "BOOT" for f in role_errs)
+        rev = [f for f in findings if f.code == "E_CAPACITOR_REVERSED"]
+        assert len(rev) == 1 and rev[0].where.ref == "C_POL"
+        review = review_design(grounded)
+        assert any(r.code == "S_HV_NO_SPACING_STANDARD" for r in review.suggestions)
+        # Setting board.spacing clears the HV spacing suggestion.
+        raw_spaced = dict(filled)
+        raw_spaced["board"] = {"width": "40mm", "height": "40mm", "spacing": "B2"}
+        review2 = review_design(ground(Design.model_validate(raw_spaced), idx))
+        assert not any(
+            r.code == "S_HV_NO_SPACING_STANDARD" for r in review2.suggestions
+        )
+    finally:
+        idx.close()

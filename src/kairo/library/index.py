@@ -235,6 +235,14 @@ class LibraryIndex:
         """Close the database."""
         self._db.close()
 
+    def __enter__(self) -> LibraryIndex:
+        """Enter the context manager and return this library index."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the library index when leaving the context manager."""
+        self.close()
+
     def update(
         self, libraries: Sequence[Library], *, workers: int | None = None
     ) -> UpdateReport:
@@ -456,6 +464,19 @@ class LibraryIndex:
             lib
             for (lib,) in self._db.execute(
                 "SELECT DISTINCT lib FROM symbols ORDER BY lib"
+            )
+        ]
+
+    def footprint_libraries(self) -> list[str]:
+        """The nickname of every indexed footprint library that holds one.
+
+        Returns:
+            The nicknames in order.
+        """
+        return [
+            lib
+            for (lib,) in self._db.execute(
+                "SELECT DISTINCT lib FROM footprints ORDER BY lib"
             )
         ]
 

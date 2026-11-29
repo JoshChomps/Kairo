@@ -16,6 +16,8 @@ rating for (``pin_ratings``), against the range its net can reach.
 from __future__ import annotations
 
 import dataclasses
+import itertools
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -37,7 +39,13 @@ from kairo.calc.capacitor import (
     least_capacitance,
     within_stable_region,
 )
-from kairo.defaults import collecting, net_spread, part_spread, stated_only
+from kairo.defaults import (
+    VOLTAGE_STRESS_SHARE,
+    collecting,
+    net_spread,
+    part_spread,
+    stated_only,
+)
 from kairo.ir import (
     Component,
     Design,
@@ -218,7 +226,131 @@ def evaluate_requirements(
             if used:
                 result = _on_defaults(result, tuple(used))
             results.append(result)
+    with collecting() as used:
+        stressed = _voltage_ratings(grounded, tree)
+    if stressed is not None:
+        results.append(_on_defaults(stressed, tuple(used)) if used else stressed)
     return tree, results
+
+
+def _rail_span(design: Design, rail: str, given: Given) -> tuple[float, float] | None:
+    """The lowest and highest voltage of a rail, or ``None`` if not bounded."""
+    net = design.nets[rail]
+    if net.min is not None and net.max is not None:
+        return net.min.value, net.max.value
+    if given.tolerance is not None:
+        half = abs(given.number) * (given.tolerance / 100.0)
+        return given.number - half, given.number + half
+    return None
+
+
+def _voltage_ratings(grounded: Grounded, tree: PowerTree) -> RequirementResult | None:
+    """Each part's stated voltage rating against the rail or rails it sits across.
+
+    Judged for a two-pin part from a rail to ground or between two power
+    rails, where Kirchhoff's voltage law fixes the magnitude across it:
+    the greatest voltage magnitude in use (from stated ``min``/``max`` or
+    the rail's nominal raised by its tolerance) must not pass the
+    rating. A part within its rating but over `VOLTAGE_STRESS_SHARE` of
+    it passes and is named as running close. A part over the rating at
+    nominal fails whatever its tolerance. A part between other nets, or
+    on a rail whose bounds are not shown, is named as not checked,
+    neither passed nor failed; a surge is the pin ratings' matter, not
+    this one's. With no part judged there is no result.
+    """
+    design = grounded.design
+    grounds = {name for name, net in design.nets.items() if net.role == "ground"}
+    ranges = _rail_ranges(grounded, tree)
+    failed: list[str] = []
+    fine: list[str] = []
+    unknown: list[str] = []
+    for ref, part in design.components.items():
+        rating = part.quantity("v_rating")
+        nets = list(dict.fromkeys(pin.net for pin in grounded.pins if pin.ref == ref))
+        if rating is None or len(nets) != 2:
+            continue
+        rails = [net for net in nets if net not in grounds]
+        if len(rails) == 1:
+            rail = rails[0]
+            given = ranges.get(rail)
+            if given is None:
+                unknown.append(ref)
+                continue
+            span = _rail_span(design, rail, given)
+            nominal = abs(given.number)
+            if span is None:
+                most: float | None = None
+                worst_shown = given.number
+            else:
+                most = max(abs(span[0]), abs(span[1]))
+                worst_shown = span[0] if abs(span[0]) > abs(span[1]) else span[1]
+            where_label = f"on {rail}"
+            nom_label = f"{given.number:.4g} V"
+            worst_label = f"{worst_shown:.4g} V"
+        elif len(rails) == 2:
+            g0, g1 = ranges.get(rails[0]), ranges.get(rails[1])
+            if g0 is None or g1 is None:
+                unknown.append(ref)
+                continue
+            span0 = _rail_span(design, rails[0], g0)
+            span1 = _rail_span(design, rails[1], g1)
+            nominal = abs(g0.number - g1.number)
+            if span0 is None or span1 is None:
+                most = None
+            else:
+                most = max(abs(span0[1] - span1[0]), abs(span1[1] - span0[0]))
+            rail = f"{rails[0]} and {rails[1]}"
+            where_label = f"across {rail}"
+            nom_label = f"{nominal:.4g} V"
+            worst_label = f"{most:.4g} V" if most is not None else ""
+        else:
+            unknown.append(ref)
+            continue
+        if nominal > rating.value:
+            failed.append(
+                f"{ref} is rated {rating.value:g} V and sits across {rail}, "
+                f"which is {nom_label} at nominal"
+            )
+        elif most is None:
+            unknown.append(ref)
+        elif most > rating.value:
+            failed.append(
+                f"{ref} is rated {rating.value:g} V and sits across {rail}, "
+                f"which reaches {worst_label}"
+            )
+        else:
+            # Within its rating, so it passes; one that runs close is
+            # named, since how much room a part wants is its maker's to say.
+            share = 100 * most / rating.value
+            close = (
+                f", {share:.0f}% of its rating: check its datasheet's derating"
+                if share > VOLTAGE_STRESS_SHARE
+                else ""
+            )
+            fine.append(
+                f"{ref} ({rating.value:g} V) {where_label}, at most {most:.4g} V{close}"
+            )
+    if not failed and not fine:
+        return None
+    lines = [*failed, *fine]
+    if unknown:
+        lines.append(
+            "not checked, the voltage across them not being shown: "
+            + ", ".join(unknown)
+        )
+    first = (failed or fine)[0].split(" ", 1)[0]
+    return RequirementResult(
+        -1,
+        "voltage_ratings",
+        "fail" if failed else "pass",
+        "; ".join(lines),
+        to_resolve=(
+            ("Fit a part rated above its rail's greatest voltage, with margin",)
+            if failed
+            else ()
+        ),
+        where=Where(ref=first),
+    )
 
 
 def _rail_ranges(grounded: Grounded, tree: PowerTree) -> dict[str, Given | None]:
@@ -1108,6 +1240,67 @@ def _junction(
     )
 
 
+def _regulator_headroom_failure(
+    index: int,
+    kind: str,
+    grounded: Grounded,
+    tree: PowerTree,
+    ref: str,
+    net: str,
+    out_nom: float,
+    out_low: float | None = None,
+    out_high: float | None = None,
+) -> RequirementResult | None:
+    """Fail immediately if a switching regulator cannot step the right way."""
+    regulator = tree.regulator(ref)
+    if (
+        regulator is None
+        or regulator.output_net != net
+        or regulator.kind != "switching"
+    ):
+        return None
+    design = grounded.design
+    with stated_only():
+        in_given = _rail_voltage(design, tree, regulator.input_net)
+        in_span = _rail_span(design, regulator.input_net, in_given)
+    in_low = in_span[0] if in_span is not None else in_given.number
+    in_high = in_span[1] if in_span is not None else in_given.number
+    where = Where(ref=ref, net=net)
+    if regulator.kind == "switching" and regulator.topology == "buck":
+        target_high = out_high if out_high is not None else out_nom
+        if in_given.number <= out_nom or in_low <= target_high:
+            return RequirementResult(
+                index,
+                kind,
+                "fail",
+                f"{ref} is a buck regulator fed from {regulator.input_net} "
+                f"({in_low:.4g} V lowest), which cannot step up to {net} "
+                f"({target_high:.4g} V)",
+                to_resolve=(
+                    f"Use a boost stage, or raise {regulator.input_net} above "
+                    f"{target_high:.4g} V",
+                ),
+                where=where,
+            )
+    elif regulator.kind == "switching" and regulator.topology == "boost":
+        target_low = out_low if out_low is not None else out_nom
+        if out_nom <= in_given.number or target_low <= in_high:
+            return RequirementResult(
+                index,
+                kind,
+                "fail",
+                f"{ref} is a boost regulator fed from {regulator.input_net} "
+                f"({in_high:.4g} V highest), which cannot step down to {net} "
+                f"({target_low:.4g} V)",
+                to_resolve=(
+                    f"Use a buck stage, or lower {regulator.input_net} below "
+                    f"{target_low:.4g} V",
+                ),
+                where=where,
+            )
+    return None
+
+
 def _rail(
     index: int, requirement: RailVoltage, grounded: Grounded, tree: PowerTree
 ) -> RequirementResult:
@@ -1129,12 +1322,38 @@ def _rail(
     part = design.components[ref]
     if part.quantity("v_out") is None and part.quantity("v_ref") is not None:
         if part.params.get("regulator") == "switching":
-            return _switched_rail(index, requirement, grounded, ref)
-        return _adjustable(index, requirement, grounded, ref)
+            return _switched_rail(index, requirement, grounded, tree, ref)
+        return _adjustable(index, requirement, grounded, tree, ref)
     output, spread = (
         part.quantity("v_out"),
         part_spread(design, part, "v_out_tolerance"),
     )
+    if output is not None:
+        out_high = (
+            output.value * (1 + spread.value / 100) if spread is not None else None
+        )
+        out_low = (
+            output.value * (1 - spread.value / 100) if spread is not None else None
+        )
+        impossible = _regulator_headroom_failure(
+            index,
+            kind,
+            grounded,
+            tree,
+            ref,
+            net,
+            output.value,
+            out_low,
+            out_high,
+        )
+        if impossible is not None:
+            return impossible
+    else:
+        impossible = _regulator_headroom_failure(
+            index, kind, grounded, tree, ref, net, requirement.nominal.value
+        )
+        if impossible is not None:
+            return impossible
     missing: list[str] = []
     resolve: list[str] = []
     if output is None:
@@ -1429,8 +1648,17 @@ def _power(
     assert result.value is not None
     limit = rating.value * requirement.derating.value / 100
     power = result.value.value
+    # The worst case decides, so the summary gives it where it was worked out.
+    corners = result.corners
+    most = (
+        f"at most {corners.maximum.value * 1000:.3g} mW over the tolerances, "
+        if corners is not None
+        and corners.status == "computed"
+        and corners.maximum is not None
+        else ""
+    )
     summary = (
-        f"{ref} dissipates {power * 1000:.3g} mW at nominal; the limit is "
+        f"{ref} dissipates {most}{power * 1000:.3g} mW at nominal; the limit is "
         f"{limit * 1000:.3g} mW ({requirement.derating.value:g}% of "
         f"{rating.value * 1000:g} mW)"
     )
@@ -2009,7 +2237,23 @@ def _boost_loading(
             f"Give {ref}'s least switch current limit (i_limit) from its "
             "datasheet, listed under limits as min"
         )
-    if missing or limit is None or stage.greatest is None or stage.most_duty is None:
+    if (
+        missing
+        or stage.impossible is not None
+        or limit is None
+        or stage.greatest is None
+        or stage.most_duty is None
+    ):
+        if stage.impossible is not None:
+            return RequirementResult(
+                -1,
+                kind,
+                "fail",
+                stage.impossible,
+                to_resolve=(f"Check {ref}'s input rail, output target and topology",),
+                results=tuple(r for r in (stage.duty, stage.result) if r is not None),
+                where=where,
+            )
         return RequirementResult(
             -1,
             kind,
@@ -2073,6 +2317,322 @@ def _boost_loading(
             where,
         )
     return RequirementResult(-1, kind, "pass", summary, results=results, where=where)
+
+
+def _cap_stability_inputs(
+    cap: str,
+    grounded: Grounded,
+    tree: PowerTree,
+    net: str,
+    store: PartStore | None,
+) -> tuple[
+    float | None, float | None, float | None, float | None, list[str], list[str]
+]:
+    """Collect worst-case capacitance and ESR bounds for one output capacitor."""
+    design = grounded.design
+    item = design.components[cap]
+    missing: list[str] = []
+    resolve: list[str] = []
+    c_low: float | None = None
+    c_high: float | None = None
+    try:
+        marked = parse_quantity(item.value or "", "F", bare=True)
+    except ValueError:
+        marked = None
+        missing.append(f"{cap}: no capacitance in its value field")
+        resolve.append(f"Give {cap}'s value, for example 22uF")
+    dielectric = item.params.get("dielectric")
+    tolerance = part_spread(design, item, "tolerance")
+    if marked is not None:
+        nominal = _given(
+            "Cnom",
+            marked.value,
+            "F",
+            ref=cap,
+            tolerance=tolerance.value if tolerance else None,
+            source=tolerance.source if tolerance else "missing",
+        )
+        if not isinstance(dielectric, str):
+            missing.append(f"{cap}: its kind (dielectric) is not given")
+            resolve.append(
+                f"Say what {cap} is (dielectric: X7R, C0G, tantalum, "
+                "electrolytic, polymer)"
+            )
+        elif dielectric.upper() in TEMPERATURE_LOSS:
+            mpn = item.params.get("mpn")
+            curve = None
+            if isinstance(mpn, str) and store is not None:
+                try:
+                    found = store.get(mpn)
+                    curve = found.dc_bias if found else None
+                except PartsError as exc:
+                    missing.append(
+                        f"{cap}: the part file for {mpn} cannot be used: {exc}"
+                    )
+            effective = mlcc_effective_capacitance(
+                nominal,
+                _rail_voltage(design, tree, net),
+                dielectric=dielectric,
+                curve=curve,
+                ref=cap,
+                mpn=mpn if isinstance(mpn, str) else None,
+            )
+            if effective.value is None or effective.accuracy.status != "verified":
+                missing += list(effective.accuracy.unverified_because)
+                resolve += list(effective.accuracy.to_resolve)
+            else:
+                c_low = effective.value.value
+                tol_frac = (tolerance.value if tolerance else 0.0) / 100.0
+                c_high = max(c_low, marked.value * (1.0 + tol_frac))
+        elif dielectric.upper() in STABLE_KINDS | BIAS_FREE:
+            c_low = least_capacitance(nominal)
+            if c_low is None:
+                missing.append(f"{cap}: no tolerance on its capacitance")
+                resolve.append(f"Give {cap}'s tolerance")
+            else:
+                tol_frac = (tolerance.value if tolerance else 0.0) / 100.0
+                c_high = marked.value * (1.0 + tol_frac)
+        else:
+            missing.append(f"{cap}: Kairo does not know the dielectric {dielectric}")
+            resolve.append(
+                f"Give {cap}'s dielectric as a class II code (X7R, X5R), C0G, or "
+                "its kind (tantalum, electrolytic, polymer, film)"
+            )
+    esr_low, esr_high = item.quantity("esr_min"), item.quantity("esr_max")
+    if esr_low is None or esr_high is None:
+        missing.append(
+            f"{cap}: its ESR range is not given"
+            + (" (one value is not a range)" if item.quantity("esr") else "")
+        )
+        resolve.append(
+            f"Give the lowest and highest ESR {cap} can have (esr_min, esr_max) "
+            "from its datasheet"
+        )
+    return (
+        c_low,
+        c_high,
+        esr_low.value if esr_low is not None else None,
+        esr_high.value if esr_high is not None else None,
+        missing,
+        resolve,
+    )
+
+
+def _parallel_esr(freq_hz: float, caps: list[float], esrs: list[float]) -> float:
+    """Real part of parallel RC branches ``Re(Z_eq(j * 2 * pi * f))``."""
+    w = 2.0 * math.pi * freq_hz
+    g = 0.0
+    b = 0.0
+    for c, r in zip(caps, esrs, strict=True):
+        wc = w * c
+        denom = 1.0 + (wc * r) ** 2
+        g += (wc * wc * r) / denom
+        b += wc / denom
+    if g == 0.0 and b == 0.0:
+        return 0.0
+    return g / (g * g + b * b)
+
+
+def _parallel_esr_dc(caps: list[float], esrs: list[float]) -> float:
+    """Low-frequency limit of ``Re(Z_eq)`` as ``f -> 0``."""
+    total_c = sum(caps)
+    if total_c <= 0.0:
+        return 0.0
+    return sum(c * c * r for c, r in zip(caps, esrs, strict=True)) / (total_c * total_c)
+
+
+def _parallel_esr_inf(esrs: list[float]) -> float:
+    """High-frequency limit of ``Re(Z_eq)`` as ``f -> inf``: parallel of all ESRs."""
+    if any(r <= 0.0 for r in esrs):
+        return 0.0
+    return 1.0 / sum(1.0 / r for r in esrs)
+
+
+def _fmt_hz(freq_hz: float) -> str:
+    if freq_hz >= 1e6:
+        return f"{freq_hz / 1e6:.3g} MHz"
+    if freq_hz >= 1e3:
+        return f"{freq_hz / 1e3:.3g} kHz"
+    return f"{freq_hz:.3g} Hz"
+
+
+def _crossing_frequency(
+    caps: list[float], esrs: list[float], bound: float, *, low_side: bool
+) -> float | None:
+    """Locate a frequency where ``Re(Z_eq(f))`` crosses ``bound`` over 1 Hz..1 GHz."""
+    freqs = [10.0 ** (9.0 * k / 36.0) for k in range(37)]
+    vals = [_parallel_esr(f, caps, esrs) for f in freqs]
+    for f0, f1, v0, v1 in zip(freqs, freqs[1:], vals, vals[1:], strict=False):
+        crossed = (low_side and v0 >= bound > v1) or (not low_side and v0 <= bound < v1)
+        if not crossed:
+            continue
+        lo, hi, vlo = f0, f1, v0
+        for _ in range(32):
+            mid = math.sqrt(lo * hi)
+            vmid = _parallel_esr(mid, caps, esrs)
+            if (vlo - bound) * (vmid - bound) <= 0.0:
+                hi = mid
+            else:
+                lo, vlo = mid, vmid
+        return math.sqrt(lo * hi)
+    return None
+
+
+def _multi_cap_stability(
+    ref: str,
+    where: Where,
+    capacitors: list[str],
+    grounded: Grounded,
+    tree: PowerTree,
+    net: str,
+    store: PartStore | None,
+    region: dict[str, Quantity | None],
+) -> RequirementResult:
+    """Evaluate linear regulator stability across parallel output capacitors."""
+    kind = "regulator_stability"
+    part = grounded.design.components[ref]
+    c_min, need_low, need_high = (
+        _given(name, value.value, value.unit, ref=ref, source=part.source)
+        for name, value in region.items()
+        if value is not None
+    )
+    asked = (
+        f"{ref}'s datasheet requires at least {c_min.number * 1e6:g} uF with an "
+        f"ESR from {need_low.number:g} to {need_high.number:g} ohm"
+    )
+    c_lows: list[float] = []
+    c_highs: list[float] = []
+    esr_lows: list[float] = []
+    esr_highs: list[float] = []
+    all_missing: list[str] = []
+    all_resolve: list[str] = []
+    for cap in capacitors:
+        c_lo, c_hi, r_lo, r_hi, missing, resolve = _cap_stability_inputs(
+            cap, grounded, tree, net, store
+        )
+        all_missing.extend(missing)
+        all_resolve.extend(resolve)
+        if c_lo is not None and c_hi is not None:
+            c_lows.append(c_lo)
+            c_highs.append(c_hi)
+        if r_lo is not None and r_hi is not None:
+            esr_lows.append(r_lo)
+            esr_highs.append(r_hi)
+    if all_missing:
+        return _unverified(
+            -1,
+            kind,
+            f"{ref} has {len(capacitors)} output capacitors ({', '.join(capacitors)}) "
+            f"and cannot be shown inside {ref}'s stable region. {asked}",
+            all_missing,
+            all_resolve,
+            where,
+        )
+    c_tot_low = sum(c_lows)
+    if c_tot_low < c_min.number:
+        return RequirementResult(
+            -1,
+            kind,
+            "fail",
+            f"{', '.join(capacitors)}: total least capacitance is "
+            f"{c_tot_low * 1e6:.3g} uF, below the {c_min.number * 1e6:g} uF "
+            f"{ref}'s datasheet requires. {asked}",
+            where=where,
+        )
+    esr_inf_min = _parallel_esr_inf(esr_lows)
+    esr_inf_max = _parallel_esr_inf(esr_highs)
+    if len(capacitors) <= 6:
+        c_corners = list(itertools.product(*zip(c_lows, c_highs, strict=True)))
+        dc_lows = [_parallel_esr_dc(list(cs), esr_lows) for cs in c_corners]
+        dc_highs = [_parallel_esr_dc(list(cs), esr_highs) for cs in c_corners]
+        esr_dc_min = min(dc_lows)
+        esr_dc_max = max(dc_highs)
+        max_dc_corner = list(c_corners[dc_highs.index(esr_dc_max)])
+        min_dc_corner = list(c_corners[dc_lows.index(esr_dc_min)])
+        sample_freqs = [10.0 ** (9.0 * k / 36.0) for k in range(37)]
+        sampled_low = [
+            _parallel_esr(f, list(cs), esr_lows)
+            for cs in c_corners
+            for f in sample_freqs
+        ]
+        sampled_high = [
+            _parallel_esr(f, list(cs), esr_highs)
+            for cs in c_corners
+            for f in sample_freqs
+        ]
+        esr_min_all = min(esr_inf_min, esr_dc_min, *sampled_low)
+        esr_max_all = max(esr_inf_max, esr_dc_max, *sampled_high)
+    else:
+        esr_dc_max = max(esr_highs)
+        esr_min_all = esr_inf_min
+        esr_max_all = esr_dc_max
+        max_dc_corner = c_highs
+        min_dc_corner = c_lows
+
+    if esr_dc_max < need_low.number:
+        return RequirementResult(
+            -1,
+            kind,
+            "fail",
+            f"{', '.join(capacitors)}: combined ESR is at most "
+            f"{esr_dc_max:.3g} ohm across all frequencies, below the "
+            f"{need_low.number:g} ohm {ref}'s datasheet requires. {asked}",
+            where=where,
+        )
+    if esr_inf_min > need_high.number:
+        return RequirementResult(
+            -1,
+            kind,
+            "fail",
+            f"{', '.join(capacitors)}: combined ESR is at least "
+            f"{esr_inf_min:.3g} ohm across all frequencies, above the "
+            f"{need_high.number:g} ohm {ref}'s datasheet allows. {asked}",
+            where=where,
+        )
+    if esr_min_all >= need_low.number and esr_max_all <= need_high.number:
+        return RequirementResult(
+            -1,
+            kind,
+            "pass",
+            f"{', '.join(capacitors)} together give at least {c_tot_low * 1e6:.3g} uF "
+            f"with a combined ESR from {esr_min_all:.3g} to {esr_max_all:.3g} ohm "
+            f"across all frequencies. {asked}",
+            where=where,
+        )
+
+    notes: list[str] = []
+    if esr_min_all < need_low.number:
+        f_cross = _crossing_frequency(
+            min_dc_corner, esr_lows, need_low.number, low_side=True
+        )
+        if f_cross is not None:
+            notes.append(
+                f"drops below {need_low.number:g} ohm above {_fmt_hz(f_cross)}"
+            )
+        else:
+            notes.append(f"dips to {esr_min_all:.3g} ohm at high frequency")
+    if esr_max_all > need_high.number:
+        f_cross = _crossing_frequency(
+            max_dc_corner, esr_highs, need_high.number, low_side=False
+        )
+        if f_cross is not None:
+            notes.append(f"exceeds {need_high.number:g} ohm below {_fmt_hz(f_cross)}")
+        else:
+            notes.append(f"reaches {esr_max_all:.3g} ohm at low frequency")
+    crossing = "; ".join(notes) or "crosses the ESR boundary with frequency"
+    return _unverified(
+        -1,
+        kind,
+        f"{ref} has {len(capacitors)} output capacitors ({', '.join(capacitors)}); "
+        f"their combined ESR spans {esr_min_all:.3g} to {esr_max_all:.3g} ohm "
+        f"({crossing}), and {ref}'s crossover frequency is not stated. {asked}",
+        [f"{ref}: combined ESR crosses the stable band with frequency"],
+        [
+            "Simulate the loop with the regulator's own model, or leave one "
+            "output capacitor inside the ESR window"
+        ],
+        where,
+    )
 
 
 def _stability(
@@ -2142,91 +2702,13 @@ def _stability(
             where=where,
         )
     if len(capacitors) > 1:
-        return _unverified(
-            -1,
-            kind,
-            f"{ref} has {len(capacitors)} output capacitors "
-            f"({', '.join(capacitors)}); their combined ESR is not worked out",
-            [f"{ref}: several output capacitors in parallel"],
-            [
-                "Simulate the loop with the regulator's own model, or leave one "
-                "output capacitor for this check"
-            ],
-            where,
+        return _multi_cap_stability(
+            ref, where, capacitors, grounded, tree, net, store, region
         )
     cap = capacitors[0]
-    item = design.components[cap]
-    missing: list[str] = []
-    resolve: list[str] = []
-    c_low: float | None = None
-    try:
-        marked = parse_quantity(item.value or "", "F", bare=True)
-    except ValueError:
-        marked = None
-        missing.append(f"{cap}: no capacitance in its value field")
-        resolve.append(f"Give {cap}'s value, for example 22uF")
-    dielectric = item.params.get("dielectric")
-    tolerance = part_spread(design, item, "tolerance")
-    if marked is not None:
-        nominal = _given(
-            "Cnom",
-            marked.value,
-            "F",
-            ref=cap,
-            tolerance=tolerance.value if tolerance else None,
-            source=tolerance.source if tolerance else "missing",
-        )
-        if not isinstance(dielectric, str):
-            missing.append(f"{cap}: its kind (dielectric) is not given")
-            resolve.append(
-                f"Say what {cap} is (dielectric: X7R, C0G, tantalum, "
-                "electrolytic, polymer)"
-            )
-        elif dielectric.upper() in TEMPERATURE_LOSS:
-            mpn = item.params.get("mpn")
-            curve = None
-            if isinstance(mpn, str) and store is not None:
-                try:
-                    found = store.get(mpn)
-                    curve = found.dc_bias if found else None
-                except PartsError as exc:
-                    missing.append(
-                        f"{cap}: the part file for {mpn} cannot be used: {exc}"
-                    )
-            effective = mlcc_effective_capacitance(
-                nominal,
-                _rail_voltage(design, tree, net),
-                dielectric=dielectric,
-                curve=curve,
-                ref=cap,
-                mpn=mpn if isinstance(mpn, str) else None,
-            )
-            if effective.value is None or effective.accuracy.status != "verified":
-                missing += list(effective.accuracy.unverified_because)
-                resolve += list(effective.accuracy.to_resolve)
-            else:
-                c_low = effective.value.value
-        elif dielectric.upper() in STABLE_KINDS | BIAS_FREE:
-            c_low = least_capacitance(nominal)
-            if c_low is None:
-                missing.append(f"{cap}: no tolerance on its capacitance")
-                resolve.append(f"Give {cap}'s tolerance")
-        else:
-            missing.append(f"{cap}: Kairo does not know the dielectric {dielectric}")
-            resolve.append(
-                f"Give {cap}'s dielectric as a class II code (X7R, X5R), C0G, or "
-                "its kind (tantalum, electrolytic, polymer, film)"
-            )
-    esr_low, esr_high = item.quantity("esr_min"), item.quantity("esr_max")
-    if esr_low is None or esr_high is None:
-        missing.append(
-            f"{cap}: its ESR range is not given"
-            + (" (one value is not a range)" if item.quantity("esr") else "")
-        )
-        resolve.append(
-            f"Give the lowest and highest ESR {cap} can have (esr_min, esr_max) "
-            "from its datasheet"
-        )
+    c_low, _, esr_low_val, esr_high_val, missing, resolve = _cap_stability_inputs(
+        cap, grounded, tree, net, store
+    )
     c_min, need_low, need_high = (
         _given(name, value.value, value.unit, ref=ref, source=part.source)
         for name, value in region.items()
@@ -2240,8 +2722,8 @@ def _stability(
     # value outside the region is a failure whatever the rest turns out to be.
     reasons = within_stable_region(
         c_low if c_low is not None else c_min.number,
-        esr_low.value if esr_low is not None else need_low.number,
-        esr_high.value if esr_high is not None else need_high.number,
+        esr_low_val if esr_low_val is not None else need_low.number,
+        esr_high_val if esr_high_val is not None else need_high.number,
         c_min=c_min,
         esr_min=need_low,
         esr_max=need_high,
@@ -2260,19 +2742,23 @@ def _stability(
             resolve,
             where,
         )
-    assert c_low is not None and esr_low is not None and esr_high is not None
+    assert c_low is not None and esr_low_val is not None and esr_high_val is not None
     return RequirementResult(
         -1,
         kind,
         "pass",
         f"{cap} gives at least {c_low * 1e6:.3g} uF with an ESR from "
-        f"{esr_low.value:g} to {esr_high.value:g} ohm. {asked}",
+        f"{esr_low_val:g} to {esr_high_val:g} ohm. {asked}",
         where=where,
     )
 
 
 def _switched_rail(
-    index: int, requirement: RailVoltage, grounded: Grounded, ref: str
+    index: int,
+    requirement: RailVoltage,
+    grounded: Grounded,
+    tree: PowerTree,
+    ref: str,
 ) -> RequirementResult:
     """A rail a switching regulator sets by its reference and feedback divider."""
     net = requirement.net
@@ -2283,6 +2769,11 @@ def _switched_rail(
     allowed_high = requirement.nominal.value * (1 + requirement.tolerance.value / 100)
     band = f"allowed is {allowed_low:.4g} V to {allowed_high:.4g} V"
     if result is None or result.value is None:
+        impossible = _regulator_headroom_failure(
+            index, kind, grounded, tree, ref, net, requirement.nominal.value
+        )
+        if impossible is not None:
+            return impossible
         return _unverified(
             index,
             kind,
@@ -2291,6 +2782,19 @@ def _switched_rail(
             resolve,
             where,
         )
+    impossible = _regulator_headroom_failure(
+        index,
+        kind,
+        grounded,
+        tree,
+        ref,
+        net,
+        result.value.value,
+        result.case.minimum if result.case is not None else None,
+        result.case.maximum if result.case is not None else None,
+    )
+    if impossible is not None:
+        return impossible
     if result.case is None or missing:
         return RequirementResult(
             index,
@@ -2318,7 +2822,11 @@ def _switched_rail(
 
 
 def _adjustable(
-    index: int, requirement: RailVoltage, grounded: Grounded, ref: str
+    index: int,
+    requirement: RailVoltage,
+    grounded: Grounded,
+    tree: PowerTree,
+    ref: str,
 ) -> RequirementResult:
     """A rail set by an adjustable regulator's feedback divider.
 
@@ -2437,6 +2945,19 @@ def _adjustable(
     allowed_high = requirement.nominal.value * (1 + requirement.tolerance.value / 100)
     band = f"allowed is {allowed_low:.4g} V to {allowed_high:.4g} V"
     assert result.value is not None
+    impossible = _regulator_headroom_failure(
+        index,
+        kind,
+        grounded,
+        tree,
+        ref,
+        net,
+        result.value.value,
+        result.case.minimum if result.case is not None else None,
+        result.case.maximum if result.case is not None else None,
+    )
+    if impossible is not None:
+        return impossible
     if result.case is None or missing:
         return RequirementResult(
             index,
@@ -2600,6 +3121,8 @@ class _Stage:
         missing: What kept it from being established, a line each.
         resolve: What to supply, a line each.
         duty: A boost stage's duty cycle calculation.
+        impossible: Reason the stage cannot operate as wired, if already
+            shown at nominal or worst-case voltages.
     """
 
     result: CalcResult | None
@@ -2607,6 +3130,7 @@ class _Stage:
     missing: tuple[str, ...]
     resolve: tuple[str, ...]
     duty: CalcResult | None = None
+    impossible: str | None = None
 
     @property
     def most_duty(self) -> float | None:
@@ -2685,9 +3209,60 @@ def _stage(grounded: Grounded, tree: PowerTree, regulator: Regulator) -> _Stage:
     made, more_missing, more_resolve = _made_voltage(grounded, tree, regulator)
     missing += more_missing
     resolve += more_resolve
+    v_in = _rail_voltage(design, tree, regulator.input_net)
+    in_span = _rail_span(design, regulator.input_net, v_in)
+    out_span = _rail_span(design, regulator.output_net, made)
+    if regulator.topology != "boost":
+        if v_in.number <= made.number:
+            return _Stage(
+                None,
+                frequency,
+                (),
+                (),
+                impossible=(
+                    f"{ref} is a buck stage from {regulator.input_net} "
+                    f"({v_in.number:.4g} V) to {regulator.output_net} "
+                    f"({made.number:.4g} V), which cannot step a voltage up"
+                ),
+            )
+        if in_span is not None and out_span is not None and in_span[0] <= out_span[1]:
+            return _Stage(
+                None,
+                frequency,
+                (),
+                (),
+                impossible=(
+                    f"{ref} is a buck stage whose lowest input ({in_span[0]:.4g} V) "
+                    f"falls to or below its highest output ({out_span[1]:.4g} V)"
+                ),
+            )
+    else:
+        if made.number <= v_in.number:
+            return _Stage(
+                None,
+                frequency,
+                (),
+                (),
+                impossible=(
+                    f"{ref} is a boost stage from {regulator.input_net} "
+                    f"({v_in.number:.4g} V) to {regulator.output_net} "
+                    f"({made.number:.4g} V), which cannot step a voltage down"
+                ),
+            )
+        if in_span is not None and out_span is not None and out_span[0] <= in_span[1]:
+            return _Stage(
+                None,
+                frequency,
+                (),
+                (),
+                impossible=(
+                    f"{ref} is a boost stage whose lowest output ({out_span[0]:.4g} V) "
+                    f"falls to or below its highest input ({in_span[1]:.4g} V)"
+                ),
+            )
     inputs = {
         "v_out": made,
-        "v_in": _rail_voltage(design, tree, regulator.input_net),
+        "v_in": v_in,
         "f_sw": frequency,
         "l": _given(
             regulator.inductor,
@@ -2700,7 +3275,10 @@ def _stage(grounded: Grounded, tree: PowerTree, regulator: Regulator) -> _Stage:
     }
     if regulator.topology == "boost":
         return _boost_ripple(part, ref, inputs, frequency, missing, resolve)
-    result = calculate("buck_ripple_current", inputs)
+    try:
+        result = calculate("buck_ripple_current", inputs)
+    except ValueError as exc:
+        return _Stage(None, frequency, (), (), impossible=str(exc))
     for line, cure in zip(*_from_result(result), strict=False):
         if line not in missing:
             missing.append(line)
@@ -2870,6 +3448,18 @@ def _inductor_current(
         )
     result, stage, missing, resolve = _peak_current(grounded, tree, regulator)
     results = tuple(r for r in (stage.result, result) if r is not None)
+    if stage.impossible is not None:
+        return RequirementResult(
+            index,
+            kind,
+            "fail",
+            stage.impossible,
+            to_resolve=(
+                f"Check {regulator.ref}'s input rail, output target and topology",
+            ),
+            results=results,
+            where=where,
+        )
     if result is None or result.case is None or missing:
         return RequirementResult(
             index,
@@ -2932,6 +3522,16 @@ def _current_limit(
         )
     result, stage, missing, resolve = _peak_current(grounded, tree, regulator)
     results = tuple(r for r in (stage.result, result) if r is not None)
+    if stage.impossible is not None:
+        return RequirementResult(
+            -1,
+            kind,
+            "fail",
+            stage.impossible,
+            to_resolve=(f"Check {ref}'s input rail, output target and topology",),
+            results=results,
+            where=where,
+        )
     if result is None or result.case is None or missing:
         return RequirementResult(
             -1,
@@ -3009,6 +3609,17 @@ def _ripple(
     ref = capacitors[0]
     part = design.components[ref]
     stage = _stage(grounded, tree, regulator)
+    if stage.impossible is not None:
+        return RequirementResult(
+            index,
+            kind,
+            "fail",
+            stage.impossible,
+            to_resolve=(
+                f"Check {regulator.ref}'s input rail, output target and topology",
+            ),
+            where=where,
+        )
     missing = list(stage.missing)
     resolve = list(stage.resolve)
     current = None

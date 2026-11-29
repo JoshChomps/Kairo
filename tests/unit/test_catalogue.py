@@ -614,8 +614,12 @@ def test_a_design_that_names_its_parts_rests_on_their_figures_not_on_defaults(
     report = bare.accuracy_report(data)
     assert "catalogue" not in report
     assert not any("LCSC" in row["source"] for row in report["tolerances"])
-    with pytest.raises(ToolError, match="E_CATALOGUE_UNAVAILABLE"):
+    with pytest.raises(ToolError, match="E_CATALOGUE_UNAVAILABLE") as refused:
         bare.find_part("resistor", "10k")
+    # A model read the old wording as a reason to stop and ask; it must
+    # read as a detour that the design does not need.
+    assert "does not need it" in str(refused.value)
+    assert "fails the same way for every part" in str(refused.value)
 
 
 def drawn_netlist() -> Netlist:

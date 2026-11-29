@@ -1,0 +1,29 @@
+{
+ "seed": "kairo-split-2026-11-09",
+ "made": "2026-11-09",
+ "note": "Made after every public attempt of 2026-11-08 had been read, so the check set's first numbers are not unseen.",
+ "diagnosis": [
+  "boost_refusal",
+  "boost_sync_refusal",
+  "buck_tps54202",
+  "holdup_mlcc",
+  "i2c_sensor",
+  "ldo_adjustable",
+  "ldo_lm1117",
+  "ldo_overloaded",
+  "led_indicator",
+  "opamp_gain_of_two",
+  "rc_lowpass",
+  "reverse_polarity"
+ ],
+ "check": [
+  "boost_sync_tps61090",
+  "boost_tps61085",
+  "buck_refusal",
+  "charger_bq24075",
+  "ldo_3v3",
+  "mcu_minimum",
+  "rc_lowpass_refusal",
+  "usb_c_sink"
+ ]
+}

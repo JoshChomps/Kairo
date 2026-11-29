@@ -9,17 +9,27 @@ Resolution order:
 1. the exact pin name;
 2. the same name in another letter case, then the pin's alternate names;
 3. an alias the project's owner approved (for example ``VIN`` for ``VI``);
-4. the pin number, only for a pin that has no name of its own (or whose
-   name is a number), such as a resistor's pins or a logic gate's
-   unnamed input. A pin that has a name must be called by it, so a
-   number recalled from memory for a named pin is refused.
+4. the name in plain form: KiCad's overbar markup ``~{...}`` dropped, and
+   a name such as ``~{RESET}/PB5`` read as each of the names between its
+   slashes, in any letter case;
+5. the pin number, only for a pin whose name says nothing the number
+   does not: no name (a resistor's pins, a gate's unnamed input), a
+   number, or the number in a generic form such as a connector's
+   ``Pin_1``.
 
-A name that fits more than one pin is an error unless the design writes
+A pin with a function name must be called by it. A number for one is
+refused with the name it is, since the number may come from another
+package's pinout or from habit: in a model run of 2026-11-08 an LED
+written as ``D1.1`` on its anode net would have been drawn backwards,
+KiCad's LED being pin 1 the cathode. The design's report says which
+pin a plain name or a generic number was read as (`read_as`). A name
+that fits more than one pin is an error unless the design writes
 ``NAME*`` to mean all of them.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 
 from kairo.library.reader import Pin, Symbol
@@ -100,16 +110,32 @@ def resolve_pin(
     if not found and aliases and wanted in aliases:
         found = [pin for pin in pins if pin.name == aliases[wanted]]
     if not found:
+        plain = _plain(wanted)
         found = [
-            pin for pin in pins if pin.number == wanted and _numeric_or_empty(pin.name)
+            pin
+            for pin in pins
+            if plain and (plain == _plain(pin.name) or plain in _parts(pin.name))
         ]
+    if not found:
+        found = [pin for pin in pins if pin.number == wanted and _generic(pin)]
 
     if not found:
+        # A number of a named pin is refused (above), but saying which name
+        # it is saves the model a guess.
+        numbered = [pin for pin in pins if pin.number == wanted]
+        hint = (
+            f" Pins with a function are written by name: pin {wanted} is "
+            f"{numbered[0].name}, so write {ref}.{numbered[0].name}"
+            + ("*" if sum(p.name == numbered[0].name for p in pins) > 1 else "")
+            + "."
+            if numbered
+            else ""
+        )
         raise PinError(
             "E_PIN_UNKNOWN",
             ref,
             name,
-            f"{ref} ({symbol.name}) has no pin {wanted!r}. Its pins: "
+            f"{ref} ({symbol.name}) has no pin {wanted!r}.{hint} Its pins: "
             f"{', '.join(real) or 'none'}.",
             real,
         )
@@ -139,5 +165,79 @@ def pin_label(pin: Pin) -> str:
     return pin.number if pin.name in ("", "~") else pin.name
 
 
-def _numeric_or_empty(name: str) -> bool:
-    return name in ("", "~") or name.isdigit()
+def pin_form(symbol: Symbol, unit: int = 1) -> dict[str, str]:
+    """A symbol's pins as a form to fill in: each pin's name, and no net.
+
+    The keys are what `resolve_pin` takes: a pin's name, its number where
+    it has no name, and ``NAME*`` once for a name several pins share. A
+    pin the library marks ``no_connect`` comes filled in as open; every
+    other value is empty, for the net.
+
+    Args:
+        symbol: The part's symbol.
+        unit: The unit the part is.
+
+    Returns:
+        The form, in the library's pin order.
+    """
+    pins = [
+        pin for pin in symbol.pins if pin.unit in (0, unit) and pin.body_style in (0, 1)
+    ]
+    form: dict[str, str] = {}
+    for pin in pins:
+        label = pin_label(pin)
+        if sum(pin_label(other) == label for other in pins) > 1:
+            label += "*"
+        if label not in form:
+            form[label] = "no_connect" if pin.electrical_type == "no_connect" else ""
+    return form
+
+
+def read_as(pin: Pin, written: str) -> str | None:
+    """Say which pin a design's pin was read as, when it did not name it.
+
+    Args:
+        pin: The pin it resolved to.
+        written: The pin as the design wrote it, ``NAME*`` included.
+
+    Returns:
+        None when the design gave the pin's own name in any letter case, one
+        of its alternate names, or the number of a pin with no name;
+        otherwise the pin's name and number, for the design's report.
+    """
+    wanted = written[:-1] if written.endswith("*") and len(written) > 1 else written
+    own = [pin.name, *(alt.name for alt in pin.alternates)]
+    if any(wanted.lower() == name.lower() for name in own):
+        return None
+    if _generic(pin) and wanted == pin.number:
+        return None
+    return f"{pin.name or 'no name'} (pin {pin.number})"
+
+
+def _generic(pin: Pin) -> bool:
+    """Whether a pin's name says nothing its number does not.
+
+    No name, a number, or the number after ``Pin``, ``P`` or ``Pad`` with an
+    optional ``_``, ``-`` or space, in any letter case and with leading
+    zeros (``Pin_1``, ``P01``).
+    """
+    if pin.name in ("", "~") or pin.name.isdigit():
+        return True
+    found = _GENERIC.fullmatch(pin.name)
+    return bool(found) and found.group(1).lstrip("0") == pin.number.lstrip("0")
+
+
+_GENERIC = re.compile(r"(?:pin|pad|p)[_\- ]?(\d+)", re.IGNORECASE)
+
+
+_MARKUP = re.compile(r"[~{}]")
+
+
+def _plain(name: str) -> str:
+    """A pin name without KiCad's overbar markup, in lower case."""
+    return _MARKUP.sub("", name).lower()
+
+
+def _parts(name: str) -> list[str]:
+    """The names a pin name such as ``~{RESET}/PB5`` gives between slashes."""
+    return [part for part in _plain(name).split("/") if part] if "/" in name else []

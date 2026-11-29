@@ -46,18 +46,23 @@ STOP = (
 )
 ASK_USER = "Tell the user what the error says; only they can change this."
 READ_SCHEMA = (
-    "Call design_schema for the exact shape, correct the argument it names, "
-    "and send the call again."
+    "Call library with action 'schema' for the exact shape, correct the "
+    "argument it names, and send the call again."
 )
 
 REMEDIES: dict[str, Remedy] = {
     # Where Kairo may look and what it can run.
     "E_PATH_NOT_ALLOWED": Remedy(
-        "Use a path under one of the allowed roots that list_projects shows. "
-        "To add a root, ask the user to restart Kairo with --allowed-root."
+        "Use a path under one of the allowed roots that project (action "
+        "'list') shows. To add a root, ask the user to restart Kairo with "
+        "--allowed-root."
+    ),
+    "E_TIER_DENIED": Remedy(
+        "Tell the user that this action needs the server started at a higher "
+        "tier (--tier propose or --tier write)."
     ),
     "E_PROJECT_NOT_FOUND": Remedy(
-        "Call list_projects and pass one of the .kicad_pro files it lists."
+        "Call project with action 'list' and pass one of the .kicad_pro files it lists."
     ),
     "E_NO_PROJECT_FILE": Remedy(ASK_USER),
     "E_KICAD_UNAVAILABLE": Remedy(
@@ -71,19 +76,24 @@ REMEDIES: dict[str, Remedy] = {
         "server started with --ngspice PATH."
     ),
     "E_CATALOGUE_UNAVAILABLE": Remedy(
-        "Choose parts without find_part, from the KiCad libraries with "
-        "find_symbol, and tell the user how to build the catalogue as the "
-        "error says."
+        "Do not call parts (action 'find') again. Carry on with the design: "
+        "give each part its kind and the value the request states, and in the "
+        "report tell the user how to build the catalogue as the error says."
     ),
     "E_RENDER_UNAVAILABLE": Remedy(
-        "Read the schematic with read_schematic instead, and tell the user "
-        "the drawing could not be made."
+        "Read the schematic with project (action 'read') instead, and tell "
+        "the user the drawing could not be made."
     ),
     "E_NETLIST_UNAVAILABLE": Remedy(
-        "Run run_erc on the project to see what KiCad reports, and tell the user."
+        "Call project with action 'erc' on the project to see what KiCad "
+        "reports, and tell the user."
     ),
     "E_NETLIST_MALFORMED": Remedy(ASK_USER),
     # Arguments the call got wrong.
+    "E_ARG_MISSING": Remedy(
+        "Provide the required argument named in the error for that action, "
+        "and send the call again."
+    ),
     "E_JSON_INVALID": Remedy(
         "Send the argument as a JSON object or list itself, not as a string, "
         "and fix the place the error points to."
@@ -94,19 +104,19 @@ REMEDIES: dict[str, Remedy] = {
         "design again; the other lines were read."
     ),
     "E_PATCH_INVALID": Remedy(
-        "Call design_schema with part 'patch' for the shape of each operation, "
-        "correct the one named, and send the call again."
+        "Call library (action 'schema', part 'patch') for the shape of each "
+        "operation, correct the one named, and send the call again."
     ),
     "E_SCHEMA_PART": Remedy(
-        "Call design_schema with part design, patch, board or all."
+        "Call library (action 'schema') with part design, patch, board or simulate."
     ),
     "E_NO_DESIGN": Remedy(
-        "Pass the design to make_board, or build the project with apply_design "
-        "in this run first."
+        "Pass the design to board, or build the project with design (action "
+        "'apply') first."
     ),
     "E_NO_BOARD": Remedy(
-        "Add board to the design (design_schema with part 'board' gives its "
-        "shape) and call make_board again."
+        "Add board to the design (library with action 'schema', part 'board' "
+        "gives its shape) and call board again."
     ),
     "E_OPERATION": Remedy(
         "Correct the operation the error names: op is add_part, remove_part or "
@@ -133,13 +143,17 @@ REMEDIES: dict[str, Remedy] = {
         "unit."
     ),
     "E_PART_QUERY": Remedy("Correct the search argument the error names."),
+    "E_PART_QUERY_INVALID": Remedy(
+        "Pass 1 to 25 query objects in queries, each with kind, value, and "
+        "optional filters."
+    ),
     "E_PART_INVALID": Remedy(
         "Correct the figure the error names, giving each as an object with "
         "value and the datasheet page."
     ),
     "E_SIM_REQUEST_INVALID": Remedy(
-        "Correct the simulation request as the error says; design_schema "
-        "gives the design's shape."
+        "Correct the simulation request as the error says; library (action "
+        "'schema', part 'simulate') gives the exact shape."
     ),
     "E_VIOLATION_TYPE_UNKNOWN": Remedy(
         "Ask for one of the violation types the error lists, or leave the type "
@@ -147,31 +161,36 @@ REMEDIES: dict[str, Remedy] = {
     ),
     # Names the libraries or the schematic do not have.
     "E_SYMBOL_UNKNOWN": Remedy(
-        "Find the symbol with find_symbol and use the lib_id it returns."
+        "Find the symbol with library (action 'find_symbol') and use the "
+        "lib_id it returns."
     ),
     "E_FOOTPRINT_UNKNOWN": Remedy(
-        "Find the footprint with find_footprint and use the lib_id it returns."
+        "Find the footprint with library (action 'find_footprint') and use the "
+        "lib_id it returns."
     ),
     "E_PIN_UNKNOWN": Remedy(
-        "Read the part's pins with get_symbol_pins and use a name or number it lists."
+        "Read the part's pins with library (action 'symbol_pins') and use a "
+        "name or number it lists."
     ),
     "E_PIN_AMBIGUOUS": Remedy(
-        "Read the part's pins with get_symbol_pins and give the pin by number, "
-        "or as NAME* where every unit's copy is meant."
+        "Read the part's pins with library (action 'symbol_pins') and give "
+        "the pin by number, or as NAME* where every unit's copy is meant."
     ),
     "E_PIN": Remedy(
-        "Read the part's pins with trace_net or get_symbol_pins and use a pin "
-        "number it lists."
+        "Read the part's pins with project (action 'trace_net') or library "
+        "(action 'symbol_pins') and use a pin number it lists."
     ),
     "E_PIN_ON_TWO_NETS": Remedy(
         "Put each pin on one net only; join the two nets if they are one."
     ),
     "E_PIN_PAD_MISMATCH": Remedy(
         "Choose a footprint whose pads match the symbol's pin numbers; "
-        "find_footprint with the package name lists candidates."
+        "library (action 'find_footprint') with the package name lists "
+        "candidates."
     ),
     "E_UNIT_UNKNOWN": Remedy(
-        "Read the part's units with get_symbol_pins and use a unit it has."
+        "Read the part's units with library (action 'symbol_pins') and use a "
+        "unit it has."
     ),
     "E_PIN_TWICE": Remedy(
         "Give each pin one net, or list it under no_connect, not both."
@@ -180,7 +199,8 @@ REMEDIES: dict[str, Remedy] = {
         "Give every pin the error lists a net, or list it under no_connect."
     ),
     "E_NET_UNKNOWN": Remedy(
-        "Use a net name read_schematic lists; the error gives the closest ones."
+        "Use a net name project (action 'read') lists; the error gives the "
+        "closest ones."
     ),
     "E_NET_UNNAMED": Remedy(
         "Use a named net, or ask the user to put a label on this one in KiCad."
@@ -189,7 +209,7 @@ REMEDIES: dict[str, Remedy] = {
         "Write the local net's name in the form the error gives, or use a global net."
     ),
     "E_REF_NOT_FOUND": Remedy(
-        "Use a reference read_schematic or project_summary lists."
+        "Use a reference project (action 'read' or 'summary') lists."
     ),
     "E_REF_EXISTS": Remedy("Choose a reference the project does not use yet."),
     "E_SHEET_UNKNOWN": Remedy("Use one of the sheet files the error lists."),
@@ -226,18 +246,18 @@ REMEDIES: dict[str, Remedy] = {
         "user the sheet is full."
     ),
     "E_FACTS_INVALID": Remedy(
-        "Name only nets and parts the schematic has (read_schematic lists "
-        "them) and only the keys the error allows."
+        "Name only nets and parts the schematic has (project action 'read' "
+        "lists them) and only the keys the error allows."
     ),
     "E_FACTS_FILE": Remedy(ASK_USER),
     # Writing and undoing.
     "E_NO_SESSION": Remedy(
-        "Build the design with apply_design first; Kairo edits only designs "
-        "it applied in this run."
+        "Build the design with design (action 'apply') first; Kairo edits "
+        "only designs it has applied."
     ),
     "E_FILE_CHANGED": Remedy(
-        "The file changed while the call worked. Read it again (read_schematic "
-        "or project_summary) and send the call again.",
+        "The file changed while the call worked. Read it again (project "
+        "action 'read' or 'summary') and send the call again.",
         retryable=True,
     ),
     "E_WRITE_FAILED": Remedy(ASK_USER),
@@ -273,8 +293,9 @@ REMEDIES: dict[str, Remedy] = {
     "E_ROUND_LIMIT": Remedy(STOP),
     "E_REPEATED_CALL": Remedy(STOP),
     "E_REPEATED_FAILURE": Remedy(
-        "Stop calling this tool. Read what the error points to (design_schema, "
-        "get_symbol_pins), or tell the user what the error says."
+        "Stop calling this tool. Read what the error points to (library "
+        "action 'schema' or 'symbol_pins'), or tell the user what the error "
+        "says."
     ),
     "E_TOO_MANY_CALLS": Remedy(STOP),
 }

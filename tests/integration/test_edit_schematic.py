@@ -236,14 +236,21 @@ def test_a_pull_up_is_swapped_and_kicad_confirms_it(
         out: list[Any] = []
         async with Client(build_server(settings)) as client:
             for name, arguments in (
-                ("edit_schematic", {"project": str(board), "operations": operations}),
-                ("undo", {"folder": str(board)}),
+                (
+                    "schematic",
+                    {
+                        "action": "edit",
+                        "project": str(board),
+                        "operations": operations,
+                    },
+                ),
+                ("design", {"action": "undo", "folder": str(board)}),
             ):
                 result = await client.call_tool(name, arguments)
                 assert not result.is_error, (name, result.content)
                 out.append(result.structured_content)
                 out.append((board / "pico.kicad_sch").read_bytes())
-                out.append(nets(board, kicad_cli_path) if name != "undo" else None)
+                out.append(nets(board, kicad_cli_path) if name != "design" else None)
         return out
 
     changed, on_disk, nets_after, undone, restored, _ = asyncio.run(talk())

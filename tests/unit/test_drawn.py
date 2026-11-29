@@ -139,3 +139,99 @@ def test_a_symbol_with_no_library_is_kept_as_kicad_names_it() -> None:
 def test_a_project_name_becomes_a_design_name() -> None:
     assert design_name("my board (rev 2)") == "my_board_rev_2"
     assert design_name("...") == "drawn"
+
+
+def test_kicad10_pin_number_suffix_is_stripped_from_pin_names(netlist: Netlist) -> None:
+    # KiCad 10's netlist export appends _<pin> to pinfunction (e.g. A_2, K_1,
+    # SCL_7); read_drawn strips that suffix so parts like diodes recover A and K.
+    drawn = read_drawn(netlist, "mikoto")
+    d1 = {p.pin.number: p.pin.name for p in drawn.grounded.pins if p.ref == "D1"}
+    u6 = {p.pin.number: p.pin.name for p in drawn.grounded.pins if p.ref == "U6"}
+    assert d1 == {"1": "K", "2": "A"}
+    assert u6["7"] == "SCL" and u6["8"] == "SDA"
+
+
+def test_read_drawn_accepts_pin_roles_in_facts(netlist: Netlist) -> None:
+    drawn = read_drawn(
+        netlist,
+        "mikoto",
+        {"components": {"U6": {"pin_roles": {"7": "enable_high"}}}},
+    )
+    assert drawn.grounded.design.components["U6"].pin_roles == {"7": "enable_high"}
+    with pytest.raises(DrawnError) as bad:
+        read_drawn(
+            netlist,
+            "mikoto",
+            {"components": {"U6": {"pin_roles": {"7": "not_a_role"}}}},
+        )
+    assert bad.value.code == "E_FACTS_INVALID"
+
+
+def test_read_drawn_accepts_spaces_in_imported_lib_and_footprint_ids() -> None:
+    netlist = Netlist(
+        "test",
+        ("/",),
+        (
+            Component(
+                "C1",
+                "22uF",
+                "STM32 Carrier Board-import-fps:FP-SMBJ-MFG",
+                "Altium Content Vault:CAP",
+                "",
+                "/",
+            ),
+            Component(
+                "S1",
+                "SPST SW",
+                "",
+                "Simulation Generic Components:SPST SW",
+                "",
+                "/",
+            ),
+            Component(
+                "C2",
+                "39pF",
+                "STM32 Carrier Board-import-fps:CAPC0402(1005)60_L",
+                ":CAP_1",
+                "",
+                "/",
+            ),
+        ),
+        (
+            Net(
+                "VIN",
+                (
+                    Node("C1", "1", "~", "passive"),
+                    Node("S1", "1", "1", "passive"),
+                ),
+            ),
+            Net(
+                "GND",
+                (
+                    Node("C1", "2", "~", "passive"),
+                    Node("S1", "2", "2", "passive"),
+                    Node("C2", "1", "~", "passive"),
+                    Node("C2", "2", "~", "passive"),
+                ),
+            ),
+        ),
+    )
+    drawn = read_drawn(netlist, "imported")
+    comps = drawn.grounded.design.components
+    assert comps["C1"].lib_id == "Altium Content Vault:CAP"
+    assert comps["C1"].footprint == "STM32 Carrier Board-import-fps:FP-SMBJ-MFG"
+    assert comps["S1"].lib_id == "Simulation Generic Components:SPST SW"
+    assert comps["S1"].footprint is None
+    assert comps["C2"].lib_id == ":CAP_1"
+    assert comps["C2"].footprint == "STM32 Carrier Board-import-fps:CAPC0402(1005)60_L"
+
+    for bad_id in ("Device:", "Device: R", "Device:R ", "A:B:C", "NoColon"):
+        bad_nl = Netlist(
+            "test",
+            ("/",),
+            (Component("R1", "1k", "", bad_id, "", "/"),),
+            (Net("N1", (Node("R1", "1", "1", "passive"),)),),
+        )
+        with pytest.raises(DrawnError) as exc:
+            read_drawn(bad_nl, "bad")
+        assert exc.value.code == "E_DRAWN_UNSUPPORTED"

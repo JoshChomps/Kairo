@@ -8,13 +8,14 @@ what does, and nothing is written.
 from __future__ import annotations
 
 import difflib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from kairo.ir import Design, split_pin
 from kairo.library.index import LibraryIndex
 from kairo.library.reader import Footprint, Pin, Symbol
-from kairo.library.resolve import PinError, resolve_pin
+from kairo.library.resolve import PinError, read_as, resolve_pin
 from kairo.verify.findings import Finding, Where
 
 
@@ -44,12 +45,15 @@ class Grounded:
         open_pins: Pins left open on purpose, each with its name and type,
             where no symbol gives them (a drawn schematic); their net is
             empty.
+        read_as: A warning for each pin the design wrote by its number or
+            in another form of its name, saying which pin it was read as.
     """
 
     design: Design
     symbols: dict[str, Symbol]
     pins: tuple[GroundedPin, ...]
     open_pins: tuple[GroundedPin, ...] = ()
+    read_as: tuple[Finding, ...] = ()
 
     def net_pins(self, net: str) -> list[GroundedPin]:
         """The pins on one net, in the design's order.
@@ -111,13 +115,25 @@ def ground(
                 f"{library}:{n}"
                 for n in difflib.get_close_matches(name, index.symbol_names(library), 5)
             ]
+            # Models put a footprint's library where the symbol goes.
+            footprint_library = (
+                library not in index.symbol_libraries()
+                and library in index.footprint_libraries()
+            )
             findings.append(
                 Finding(
                     "L1",
                     "E_SYMBOL_UNKNOWN",
                     "error",
                     f"{ref}: the libraries have no symbol {part.lib_id!r}. "
-                    f"Closest: {near or 'none; use find_symbol to search'}.",
+                    + (
+                        f"{library} is a footprint library: a footprint goes "
+                        "in footprint, and lib_id names a symbol, such as "
+                        "Device:R, Device:C or Device:L for a resistor, "
+                        "capacitor or inductor."
+                        if footprint_library
+                        else f"Closest: {near or 'none; use find_symbol to search'}."
+                    ),
                     Where(ref=ref),
                     "use find_symbol, then give the exact Library:Name",
                 )
@@ -147,7 +163,15 @@ def ground(
                     "L1",
                     "E_FOOTPRINT_UNKNOWN",
                     "error",
-                    f"{ref}: the libraries have no footprint {footprint!r}.",
+                    f"{ref}: the libraries have no footprint {footprint!r}."
+                    # Models invent a package name where the symbol
+                    # already names a real one.
+                    + (
+                        f" {part.lib_id} names its own, {symbol.footprint}: "
+                        "leave footprint out to use it."
+                        if symbol.footprint and index.footprint(symbol.footprint)
+                        else ""
+                    ),
                     Where(ref=ref),
                     "use find_footprint, then give the exact Library:Name",
                 )
@@ -158,6 +182,19 @@ def ground(
         )
 
     pins: list[GroundedPin] = []
+    read: list[Finding] = [
+        Finding(
+            "L1",
+            "W_CONNECTION_TURNED",
+            "warning",
+            f'"{key}": {json.dumps(nets)} in connections is read as '
+            + ", ".join(f"{key} on {net}" for net in nets)
+            + ".",
+            Where(*split_pin(key, design.components)),
+            "connections lists each net's pins; write it that way to say so",
+        )
+        for key, nets in design.turned.items()
+    ]
     taken: dict[tuple[str, str], str] = {}
     for net, names in design.connections.items():
         for written in names:
@@ -180,11 +217,23 @@ def ground(
                         "error",
                         str(exc).split(": ", 1)[1],
                         Where(ref=ref, pin=name, net=net),
-                        "use get_symbol_pins for the exact pin names",
+                        "use library (action 'symbol_pins') for the exact pin names",
                     )
                 )
                 continue
             for pin in found:
+                seen = read_as(pin, name)
+                if seen is not None:
+                    read.append(
+                        Finding(
+                            "L1",
+                            "W_PIN_READ_AS",
+                            "warning",
+                            f"{ref}.{name} is read as {ref}'s {seen}.",
+                            Where(ref=ref, pin=name, net=net),
+                            "check it is the pin meant; write its name to say so",
+                        )
+                    )
                 other = taken.get((ref, pin.number))
                 if other is not None and other != net:
                     findings.append(
@@ -203,7 +252,7 @@ def ground(
                     pins.append(GroundedPin(ref, pin, net))
     if findings:
         raise GroundingError(findings)
-    return Grounded(design, symbols, tuple(pins))
+    return Grounded(design, symbols, tuple(pins), read_as=tuple(read))
 
 
 def pin_pad_findings(

@@ -42,6 +42,9 @@ EXAMPLE = (
         ("0.125W", "W", Quantity(0.125, "W")),
         ("100n", "F", Quantity(100e-9, "F")),
         ("400kHz", "Hz", Quantity(400e3, "Hz")),
+        ("1e-07 F", "F", Quantity(1e-7, "F")),
+        ("2.2E3ohm", "ohm", Quantity(2200.0, "ohm")),
+        ("1e3", "ohm", Quantity(1000.0, "ohm")),
     ],
 )
 def test_quantities_are_read_exactly(
@@ -68,6 +71,14 @@ def test_quantities_are_read_exactly(
 def test_what_is_not_a_quantity_is_an_error_not_a_guess(text: str, unit: str) -> None:
     with pytest.raises(QuantityError):
         parse_quantity(text, unit)
+
+
+@pytest.mark.parametrize(
+    "value", [Quantity(1e-7, "F"), Quantity(4.7e-12, "F"), Quantity(2.5e9, "Hz")]
+)
+def test_a_quantity_as_kairo_prints_it_is_read_back(value: Quantity) -> None:
+    # str() gives 1e-07 F for small values, which calc replies carry.
+    assert parse_quantity(str(value), value.unit) == value
 
 
 def test_the_plans_example_validates() -> None:
@@ -214,3 +225,53 @@ def test_the_letter_marking_is_not_stretched(text: str, unit: str) -> None:
     # And never where a bare number is not allowed.
     with pytest.raises(QuantityError):
         parse_quantity("2K2", "ohm")
+
+
+def test_greek_mu_and_non_finite_quantities_are_handled_safely() -> None:
+    # Greek small mu (U+03BC) is read identically to the micro sign (U+00B5).
+    assert parse_quantity("100μF", "F") == Quantity(100e-6, "F")
+    assert parse_quantity("1μ5", "F", bare=True).value == pytest.approx(1.5e-6)
+    with pytest.raises(QuantityError, match="finite"):
+        parse_quantity("1e309 V", "V")
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (lambda d: d.update(design="CON"), "reserved Windows"),
+        (
+            lambda d: d.update(
+                sheets={"nul": {"title": "Main", "blocks": ["power_in"]}}
+            ),
+            "reserved Windows",
+        ),
+        (lambda d: d["nets"]["VIN_5V"].update(tolerance="100%"), "below 100%"),
+        (
+            lambda d: d["components"]["C1"].update(params={"v_rating": "-5V"}),
+            "v_rating must be above zero",
+        ),
+        (
+            lambda d: d["components"]["R1"]["params"].update(p_rating="0W"),
+            "p_rating must be above zero",
+        ),
+        (
+            lambda d: d["components"]["R1"]["params"].update(tolerance="150%"),
+            "below 100%",
+        ),
+        (
+            lambda d: d["requirements"].append(
+                {
+                    "type": "max_component_power",
+                    "component": "R1",
+                    "derating": "150%",
+                }
+            ),
+            "at most 100%",
+        ),
+        (lambda d: d.update(no_connect=["R1.1", "R1.1"]), "more than once"),
+    ],
+)
+def test_domain_bounds_and_reserved_names_are_refused(change: Any, says: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Design.model_validate(broken(change))
+    assert says in str(caught.value)

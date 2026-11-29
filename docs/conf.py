@@ -24,8 +24,8 @@ extensions = [
 ]
 
 # Saved third-party pages and old plan revisions live under docs/ but are
-# records, not pages of the site.
-exclude_patterns = ["_build", "history", "sources"]
+# records, not pages of the site. README.md is the repository-browser index.
+exclude_patterns = ["_build", "history", "sources", "README.md"]
 
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False

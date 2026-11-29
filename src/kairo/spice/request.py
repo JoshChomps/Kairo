@@ -234,13 +234,20 @@ class Limit(_Strict):
                 raise ValueError(f"a {self.metric} limit names a part with ref")
         elif self.net is None or self.ref is not None:
             raise ValueError(f"a {self.metric} limit names a net")
+        parsed: dict[str, Quantity] = {}
         for name in ("max", "min"):
             text = getattr(self, name)
             if text is not None:
                 try:
-                    parse_quantity(text, METRICS[self.metric])
+                    parsed[name] = parse_quantity(text, METRICS[self.metric])
                 except QuantityError as exc:
                     raise ValueError(f"{name}: {exc}") from exc
+        if (
+            "min" in parsed
+            and "max" in parsed
+            and parsed["min"].value > parsed["max"].value
+        ):
+            raise ValueError("min is above max")
         return self
 
 

@@ -43,10 +43,13 @@ def test_a_drawn_board_is_read_and_nothing_about_it_is_guessed(
         out: list[Any] = []
         async with Client(build_server(settings)) as client:
             for facts in (None, FACTS, {"nets": {"NO_SUCH": {"role": "ground"}}}):
-                arguments: dict[str, Any] = {"project": str(board)}
+                arguments: dict[str, Any] = {
+                    "action": "check_schematic",
+                    "project": str(board),
+                }
                 if facts is not None:
                     arguments["facts"] = facts
-                out.append(await client.call_tool("check_schematic", arguments))
+                out.append(await client.call_tool("analyze", arguments))
         return out
 
     bare, stated, wrong = asyncio.run(talk())
@@ -106,13 +109,21 @@ def test_facts_kept_with_the_project_are_used_without_being_restated(
         async with Client(build_server(settings)) as client:
             project = {"project": str(board)}
             calls: list[tuple[str, dict[str, Any]]] = [
-                ("save_facts", {**project, "facts": {"nets": {"NO_SUCH": {}}}}),
-                ("save_facts", {**project, "facts": FACTS}),
-                ("check_schematic", project),
+                (
+                    "schematic",
+                    {
+                        "action": "save_facts",
+                        **project,
+                        "facts": {"nets": {"NO_SUCH": {}}},
+                    },
+                ),
+                ("schematic", {"action": "save_facts", **project, "facts": FACTS}),
+                ("analyze", {"action": "check_schematic", **project}),
                 # A call's facts are laid over the kept ones.
                 (
-                    "check_schematic",
+                    "analyze",
                     {
+                        "action": "check_schematic",
                         **project,
                         "facts": {"loads": [{"net": "+3V3", "current": "80mA"}]},
                     },

@@ -853,3 +853,73 @@ def test_a_rails_greatest_current_is_followed_through_a_linear_regulator(
     assert marked.given.value.value == pytest.approx(0.3 + (3.366 - 1.8) / 990 + 0.005)
     # Marked as a minimum, it is still not a maximum.
     assert most(lambda data: with_quiescent(data, {"i_q": "min"})).missing
+
+
+def test_multi_capacitor_stability_evaluates_parallel_esr(
+    index: LibraryIndex,
+) -> None:
+    def two_in_band(d: Any) -> None:
+        d["components"]["C2"]["params"] = {
+            "tolerance": "10%",
+            "dielectric": "tantalum",
+            "esr_min": "1ohm",
+            "esr_max": "4ohm",
+        }
+        d["components"]["C3"] = dict(d["components"]["C2"])
+        d["connections"]["+3V3"].append("C3.1")
+        d["connections"]["GND"].append("C3.2")
+
+    passed = stability(index, two_in_band)
+    assert passed.status == "pass"
+    assert "across all frequencies" in passed.summary
+
+    def both_too_low(d: Any) -> None:
+        d["components"]["C2"]["params"].update(esr_min="0.1ohm", esr_max="0.4ohm")
+        d["components"]["C3"] = dict(d["components"]["C2"])
+        d["connections"]["+3V3"].append("C3.1")
+        d["connections"]["GND"].append("C3.2")
+
+    low_fail = stability(index, both_too_low)
+    assert low_fail.status == "fail"
+    assert "across all frequencies, below the 0.3 ohm" in low_fail.summary
+
+    def both_too_high(d: Any) -> None:
+        d["components"]["C2"]["params"].update(esr_min="50ohm", esr_max="80ohm")
+        d["components"]["C3"] = dict(d["components"]["C2"])
+        d["connections"]["+3V3"].append("C3.1")
+        d["connections"]["GND"].append("C3.2")
+
+    high_fail = stability(index, both_too_high)
+    assert high_fail.status == "fail"
+    assert "across all frequencies, above the 22 ohm" in high_fail.summary
+
+    def tantalum_plus_ceramic(d: Any) -> None:
+        d["components"]["C3"] = {
+            "lib_id": "Device:C",
+            "value": "100nF",
+            "params": {
+                "tolerance": "5%",
+                "dielectric": "C0G",
+                "esr_min": "5mohm",
+                "esr_max": "50mohm",
+            },
+        }
+        d["connections"]["+3V3"].append("C3.1")
+        d["connections"]["GND"].append("C3.2")
+
+    crossed = stability(index, tantalum_plus_ceramic)
+    assert crossed.status == "unverified"
+    assert "drops below 0.3 ohm above" in crossed.summary
+
+    def missing_esr(d: Any) -> None:
+        d["components"]["C3"] = {
+            "lib_id": "Device:C",
+            "value": "100nF",
+            "params": {"tolerance": "5%", "dielectric": "C0G"},
+        }
+        d["connections"]["+3V3"].append("C3.1")
+        d["connections"]["GND"].append("C3.2")
+
+    incomplete = stability(index, missing_esr)
+    assert incomplete.status == "unverified"
+    assert any("C3: its ESR range is not given" in m for m in incomplete.missing)

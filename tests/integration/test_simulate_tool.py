@@ -76,13 +76,31 @@ def test_a_filter_and_the_regulator_example_are_simulated_and_drawn(
     filtered, steady, plugged, bad, unknown = call_all(
         settings,
         [
-            ("simulate", {"design": rc, "request": step, "nets": ["OUT"]}),
-            ("simulate", {"design": ldo, "request": {"analysis": {"kind": "op"}}}),
-            ("simulate", {"design": ldo, "request": plug}),
-            ("simulate", {"design": rc, "request": {"analysis": {"kind": "tran"}}}),
             (
-                "simulate",
+                "analyze",
+                {"action": "simulate", "design": rc, "request": step, "nets": ["OUT"]},
+            ),
+            (
+                "analyze",
                 {
+                    "action": "simulate",
+                    "design": ldo,
+                    "request": {"analysis": {"kind": "op"}},
+                },
+            ),
+            ("analyze", {"action": "simulate", "design": ldo, "request": plug}),
+            (
+                "analyze",
+                {
+                    "action": "simulate",
+                    "design": rc,
+                    "request": {"analysis": {"kind": "tran"}},
+                },
+            ),
+            (
+                "analyze",
+                {
+                    "action": "simulate",
                     "design": rc,
                     "request": {
                         "analysis": {"kind": "op"},
@@ -200,8 +218,9 @@ def test_a_loop_is_measured_through_the_tool(
         settings,
         [
             (
-                "simulate",
+                "analyze",
                 {
+                    "action": "simulate",
                     "design": design,
                     "request": {
                         "analysis": sweep,
@@ -210,8 +229,9 @@ def test_a_loop_is_measured_through_the_tool(
                 },
             ),
             (
-                "simulate",
+                "analyze",
                 {
+                    "action": "simulate",
                     "design": design,
                     "request": {"analysis": sweep, "loop": {"pin": "U1.VI"}},
                 },

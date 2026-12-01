@@ -60,6 +60,7 @@ from kairo.kicad.transaction import (
 )
 from kairo.library import LibraryIndex
 from kairo.library.grounding import Grounded, GroundingError, ground
+from kairo.library.kinds import is_testpoint
 from kairo.parts import Fact, Part, PartsError, PartStore, Source
 from kairo.parts.catalogue import (
     FILE_NAME,
@@ -67,7 +68,10 @@ from kairo.parts.catalogue import (
     CatalogueError,
     CataloguePart,
 )
+from kairo.parts.distributors import Distributors, lifecycle_of, same_number
 from kairo.parts.fill import Filled, Remembered, fill, fill_from_store
+from kairo.parts.library_match import generic, match
+from kairo.parts.links import LinkedPart, LinkError, is_link, read_link
 from kairo.units import QuantityError, parse_quantity
 from kairo.verify.checklist import FOR_THE_MODEL, checklist
 from kairo.verify.connectivity import RAILS, connectivity
@@ -136,12 +140,22 @@ class DesignTools:
         workspace: The server's workspace, for KiCad, the library index
             and the allowed roots.
         parts: Datasheet facts by part number, if a parts folder is set.
+        distributors: The distributors asked about stock, price and
+            lifecycle; those whose keys the environment holds if ``None``.
     """
 
-    def __init__(self, workspace: Workspace, parts: PartStore | None = None) -> None:
+    def __init__(
+        self,
+        workspace: Workspace,
+        parts: PartStore | None = None,
+        distributors: Distributors | None = None,
+    ) -> None:
         """Start with no design sessions."""
         self._workspace = workspace
         settings = workspace.settings
+        self._distributors = distributors or Distributors.from_environ(
+            os.environ, settings.cache_dir
+        )
         self._parts = parts or PartStore(
             settings.parts_dir or settings.cache_dir / PARTS_FOLDER
         )
@@ -295,6 +309,143 @@ class DesignTools:
                 ),
             ],
         }
+
+    def distributors_set_up(self) -> dict[str, Any]:
+        """Which distributors Kairo can ask, and what would set up the rest."""
+        return {
+            "set_up": [s.name for s in self._distributors.sources],
+            "not_set_up": dict(self._distributors.missing),
+        }
+
+    def lookup_part(self, part: str) -> dict[str, Any]:
+        """Everything Kairo can find about one real part, in one answer.
+
+        The catalogue's listing, the installed KiCad symbol and footprint
+        that fit it, each distributor's stock, price and lifecycle, and
+        whether its datasheet figures are kept, so a part can be chosen,
+        drawn and bought from one call.
+
+        Args:
+            part: The maker's part number, Mouser's own (``595-...``), an
+                LCSC number as ``C25804``, or a Mouser, DigiKey, LCSC or
+                JLCPCB product page's link.
+
+        Returns:
+            ``part`` (the maker's number), ``listing``, ``kicad``,
+            ``distributors``, ``lifecycle``, ``datasheet``, ``facts_kept``,
+            ``in_stock_at`` (the sources holding stock) and ``notes``.
+
+        Raises:
+            ToolError: ``E_PART_QUERY`` if the part is blank, a link names
+                no part Kairo can read, or an LCSC number has no catalogue
+                to read it.
+        """
+        asked = part.strip()
+        if not asked:
+            raise ToolError("E_PART_QUERY: part is a part number, such as TLV76733DRVR")
+        notes: list[str] = []
+        linked: LinkedPart | None = None
+        if is_link(asked):
+            try:
+                linked = read_link(asked)
+            except LinkError as exc:
+                raise ToolError(f"E_PART_QUERY: {exc}") from exc
+            notes.append(f"Read from the {linked.site} link: {linked.number}.")
+            asked = linked.number
+        catalogue = self._catalogue()
+        listed = catalogue.lookup(asked) if catalogue is not None else None
+        if catalogue is None:
+            notes.append(
+                "No parts catalogue on this computer, so there is no JLCPCB "
+                "listing; build one with python -m kairo.parts.catalogue."
+            )
+        if listed is None and re.fullmatch(r"[Cc]\d+", asked):
+            raise ToolError(
+                f"E_PART_QUERY: {asked} is an LCSC number the "
+                + (
+                    "catalogue does not hold"
+                    if catalogue
+                    else "absent catalogue cannot read"
+                )
+                + "; give the maker's part number instead"
+            )
+        mpn = listed.mpn if listed is not None else asked
+        answers = self._distributors.ask(mpn)
+        if listed is None:
+            # Mouser's own number (595-...) is answered with the maker's
+            # number in its listing; the rest of the lookup needs that one.
+            makers = {
+                o.mpn
+                for a in answers
+                for o in a.offers
+                if o.source == "mouser"
+                and same_number(o.number, mpn)
+                and not same_number(o.mpn, mpn)
+            }
+            if len(makers) == 1:
+                maker = makers.pop()
+                notes.append(f"{mpn} is Mouser's number for the maker's {maker}.")
+                mpn = maker
+                listed = catalogue.lookup(mpn) if catalogue is not None else None
+                answers = self._distributors.ask(mpn)
+            elif linked is not None and linked.kind == "mouser" and not makers:
+                notes.append(
+                    f"{mpn} is Mouser's own number. Kairo reads the maker's "
+                    "number from it only when Mouser is set up "
+                    "(MOUSER_API_KEY); otherwise give the maker's number, "
+                    "shown on the Mouser page as 'Mfr. Part #'."
+                )
+        out: dict[str, Any] = {"part": mpn}
+        out["listing"] = None
+        if listed is not None and catalogue is not None:
+            listing = {"source": "jlcpcb", "read_on": catalogue.date, **_listed(listed)}
+            # The full match below replaces the listing's short one.
+            listing.pop("kicad", None)
+            out["listing"] = listing
+        try:
+            out["kicad"] = match(
+                self._index(),
+                mpn,
+                package=listed.package if listed is not None else "",
+                kind=listed.kind if listed is not None else "",
+            )
+        except ToolError as exc:
+            out["kicad"] = {"unavailable": str(exc)}
+        out["distributors"] = [a.as_dict() for a in answers]
+        out["lifecycle"] = lifecycle_of(answers)
+        links = [listed.datasheet] if listed is not None and listed.datasheet else []
+        links += [o.datasheet for a in answers for o in a.offers if o.datasheet]
+        out["datasheet"] = links[0] if links else None
+        out["facts_kept"] = self._parts.get(mpn) is not None
+        stocked = {o.source for a in answers for o in a.offers if (o.stock or 0) > 0}
+        if listed is not None and listed.stock > 0:
+            stocked.add("jlcpcb")
+        out["in_stock_at"] = sorted(stocked)
+        asked_sources = (catalogue is not None) + len(self._distributors.sources)
+        if asked_sources >= 2 and len(stocked) < 2:
+            notes.append(
+                f"{mpn} is in stock at {len(stocked)} of the {asked_sources} "
+                "sources asked: a single source can run out mid-build, so "
+                "name a second source or an alternate part."
+            )
+        if out["lifecycle"]["status"] in ("nrnd", "last_time_buy", "obsolete"):
+            notes.append(
+                f"{mpn} is {out['lifecycle']['status']}: choose an active part "
+                "for a new design unless the user accepts it."
+            )
+        notes.append(
+            "Stock, price and lifecycle are distributors' listings as of the "
+            "day read, never a datasheet figure; a requirement never rests "
+            "on them."
+        )
+        if not out["facts_kept"] and out["datasheet"]:
+            notes.append(
+                "No datasheet figures are kept for this part: fetch_datasheet "
+                "and read_datasheet, then save, before a check relies on it."
+            )
+        out["notes"] = [*out["kicad"].get("notes", []), *notes]
+        out["kicad"].pop("notes", None)
+        return out
 
     def fetch_datasheet(
         self, part: str | None = None, url: str | None = None
@@ -816,6 +967,24 @@ class DesignTools:
             raise ToolError(str(exc)) from exc
         design = drawn.grounded.design
         unstated = sorted(drawn.unstated.items())
+        no_connect = set(design.no_connect)
+        pins_on_net: dict[str, list[tuple[str, str]]] = {}
+        for pin in drawn.grounded.pins:
+            pins_on_net.setdefault(pin.net, []).append((pin.ref, pin.pin.name))
+        single_pin_nets = [
+            {
+                "net": net,
+                "pin": f"{pins[0][0]}.{pins[0][1]}",
+            }
+            for net, pins in sorted(pins_on_net.items())
+            if len(pins) == 1
+            and not net.startswith("unconnected-")
+            and f"{pins[0][0]}.{pins[0][1]}" not in no_connect
+            and not is_testpoint(
+                design.components[pins[0][0]].lib_id,
+                design.components[pins[0][0]].params,
+            )
+        ]
         self._filled, self._remembered = drawn.filled, drawn.remembered
         return self._noted(
             {
@@ -825,6 +994,9 @@ class DesignTools:
                     "nets": len(design.nets),
                     "pins_left_open_on_purpose": len(design.no_connect),
                     "part_numbers_from_the_drawing": len(drawn.numbered),
+                    "values_read_as": dict(
+                        list(drawn.values_read.items())[:UNSTATED_LISTED]
+                    ),
                 },
                 "unstated_supply_nets": {
                     "total": len(unstated),
@@ -838,6 +1010,10 @@ class DesignTools:
                         if unstated
                         else None
                     ),
+                },
+                "single_pin_nets": {
+                    "total": len(single_pin_nets),
+                    "listed": single_pin_nets[:UNSTATED_LISTED],
                 },
                 **self._power(drawn.grounded),
             }
@@ -2369,6 +2545,10 @@ def _listed(part: CataloguePart) -> dict[str, Any]:
             out["datasheet"] = part.datasheet
     out["stock"] = part.stock
     out["basic_part"] = part.basic
+    plain = generic(part.kind, part.package)
+    out["kicad"] = plain or {
+        "search": "parts lookup with this mpn gives the installed symbol and footprint"
+    }
     return out
 
 

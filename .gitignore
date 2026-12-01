@@ -4,32 +4,18 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-.hypothesis/
 
 # Build output
 dist/
 build/
 *.egg-info/
-docs/_build/
 
-# The compiled loops' and launcher shim's build output.
+# The compiled loops' and launcher's build output, and the compiled
+# module an editable install builds into the package folder.
 rust/*/target/
-# The compiled module, built into the package folder by an editable install.
 src/kairo/_fast*.pyd
 src/kairo/_fast*.so
 
-# Local-only files: agent notes, interview notes, drawings, eval logs,
-# internal records, secrets, and KiCad lock files.
-CLAUDE.md
-AGENTS.md
-.claude/
-PROF_QA.md
-drawings/
-internal/
-HANDOFF.md
-PLAN.md
-LANDSCAPE.md
-evals/results/*
-!evals/results/routing.jsonl
+# Secrets, and the lock files KiCad leaves beside open projects.
 .env
 *.lck

@@ -33,6 +33,10 @@ about two parts in five have no attributes at all. That snapshot held
 six parts with an LCSC number below a million and one part marked
 basic, so the long-established parts (``C25804``, the common 10k
 resistor, for one) were not in it: it was not the whole catalogue.
+
+The snapshot fetched on 2026-11-30 is whole: eight pieces (about 400 MB),
+3.4 GB unpacked, and 1,763,707 parts kept in a catalogue of 455 MB, the
+established parts (``C25804``, ``C15850``) among them.
 """
 
 from __future__ import annotations
@@ -42,16 +46,22 @@ import re
 import sqlite3
 import struct
 import sys
+import urllib.error
 import urllib.request
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
-#: Where the jlcparts project publishes its snapshot, and the pieces of it.
+#: Where the jlcparts project publishes its snapshot. It is a zip split
+#: into pieces ``cache.z01``, ``cache.z02`` and so on, then ``cache.zip``;
+#: how many depends on the snapshot's size (four on 2026-10-11, eight on
+#: 2026-11-30), so `fetch` asks for numbered pieces until one is missing.
 SOURCE_URL = "https://yaqwsx.github.io/jlcparts/data/"
-PIECES = ("cache.z01", "cache.z02", "cache.z03", "cache.zip")
+#: The most numbered pieces `fetch` asks for, so a site answering every
+#: name cannot keep it downloading.
+MOST_PIECES = 99
 #: The catalogue's file name in Kairo's cache folder.
 FILE_NAME = "parts-catalogue.sqlite3"
 #: What a figure from the catalogue says of where it came from.
@@ -429,24 +439,61 @@ def unpack(pieces: Sequence[Path], target: Path) -> int:
     return written
 
 
-def fetch(folder: Path) -> Path:
+def _download(url: str) -> bytes | None:
+    """A file's bytes, or ``None`` if the site has no such file."""
+    try:
+        with urllib.request.urlopen(url) as response:
+            return cast("bytes", response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+
+
+def fetch(folder: Path, download: Callable[[str], bytes | None] = _download) -> Path:
     """Download the snapshot's pieces and unpack them.
 
     This is the one place Kairo fetches anything, and only when a person
-    runs it.
+    runs it. The numbered pieces are asked for in order until the site
+    has no next one; then the last piece, ``cache.zip``.
 
     Args:
         folder: Where to put the pieces and the unpacked ``cache.sqlite3``.
+        download: Gets one file's bytes, ``None`` if missing; the network
+            unless a test gives another.
 
     Returns:
         The unpacked file.
+
+    Raises:
+        CatalogueError: If no numbered piece or no ``cache.zip`` is found,
+            or the pieces do not make an archive.
     """
     folder.mkdir(parents=True, exist_ok=True)
-    for name in PIECES:
-        with urllib.request.urlopen(SOURCE_URL + name) as response:
-            (folder / name).write_bytes(response.read())
+    names: list[str] = []
+    for number in range(1, MOST_PIECES + 1):
+        name = f"cache.z{number:02d}"
+        data = download(SOURCE_URL + name)
+        if data is None:
+            break
+        (folder / name).write_bytes(data)
+        names.append(name)
+    last = download(SOURCE_URL + "cache.zip")
+    if not names or last is None:
+        raise CatalogueError(
+            f"{SOURCE_URL} has no snapshot in pieces "
+            f"({len(names)} numbered pieces, cache.zip "
+            f"{'missing' if last is None else 'found'})"
+        )
+    (folder / "cache.zip").write_bytes(last)
+    names.append("cache.zip")
+    # Pieces from an earlier, larger snapshot would be read as part of
+    # this one if they were left beside it.
+    for stale in folder.glob("cache.z[0-9][0-9]"):
+        if stale.name not in names:
+            stale.unlink()
     target = folder / "cache.sqlite3"
-    unpack([folder / name for name in PIECES], target)
+    unpack([folder / name for name in names], target)
     return target
 
 

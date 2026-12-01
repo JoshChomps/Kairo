@@ -35,7 +35,13 @@ from kairo.calc import Given
 from kairo.defaults import part_spread
 from kairo.ir import Component, Design
 from kairo.library.grounding import Grounded, GroundedPin
-from kairo.library.kinds import DIODES, PASSIVES
+from kairo.library.kinds import (
+    DIODES,
+    is_protection,
+    is_terminal,
+    is_testpoint,
+    passive_kind,
+)
 
 #: Symbols that clamp, by kind: ``diode`` conducts from A to K above its
 #: forward voltage, ``zener`` also from K to A above its clamping voltage,
@@ -171,11 +177,17 @@ def clamps_of(grounded: Grounded) -> list[Clamp]:
     for ref, part in design.components.items():
         on = pins.get(ref, [])
         kind = CLAMPS.get(part.lib_id) or _diode_by_pins(part, on)
+        if kind is None and is_protection(part.lib_id, part.params):
+            kind = "tvs"
         if kind is None or len(on) != 2:
             continue
         names = {p.pin.name: p.net for p in on}
-        anode = names.get("A1" if kind == "tvs" else "A")
-        cathode = names.get("A2" if kind == "tvs" else "K")
+        if kind == "tvs":
+            anode = names.get("A1") or names.get("1")
+            cathode = names.get("A2") or names.get("2")
+        else:
+            anode = names.get("A")
+            cathode = names.get("K")
         if anode is None or cathode is None or anode == cathode:
             continue
         found.append(
@@ -405,7 +417,7 @@ def _conducts(part: Component, on: list[GroundedPin]) -> bool:
 
 
 def _kind(part: Component) -> str:
-    return PASSIVES.get(part.lib_id, ("", ""))[0]
+    return (passive_kind(part.lib_id, part.params) or ("", ""))[0]
 
 
 def _forward(design: Design, part: Component) -> float | None:
@@ -427,17 +439,16 @@ def _clamp(part: Component) -> float | None:
 
 def _is_pad(design: Design, ref: str) -> bool:
     """Whether a part is a pad to probe, connecting nothing."""
-    library, _, name = design.components[ref].lib_id.partition(":")
-    return library in _PADS or name.startswith(_PAD_NAMES)
+    part = design.components[ref]
+    return is_testpoint(part.lib_id, part.params)
 
 
 def _leaves(design: Design, ref: str) -> bool:
     """Whether a part takes its nets off the board: a connector, not a pad."""
-    return _library(design, ref) in _OFF_BOARD and not _is_pad(design, ref)
-
-
-def _library(design: Design, ref: str) -> str:
-    return design.components[ref].lib_id.partition(":")[0]
+    part = design.components[ref]
+    return is_terminal(part.lib_id, part.params) and not is_testpoint(
+        part.lib_id, part.params
+    )
 
 
 def _pins_by_net(grounded: Grounded) -> dict[str, list[GroundedPin]]:

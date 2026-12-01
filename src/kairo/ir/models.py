@@ -72,6 +72,14 @@ PARAMETERS: dict[str, str | None] = {
     "k_input": "V",
     "k_input_tolerance": "%",
     "regulator": None,
+    "kind": None,
+    "v_rwm": "V",
+    "v_rev_max": "V",
+    "i_off": None,
+    "v_ol_max": "V",
+    "v_il_max": "V",
+    "v_oh_min": "V",
+    "v_ih_min": "V",
 }
 #: Names models give a passive's own value, which is the part's value and
 #: not a parameter.
@@ -163,6 +171,7 @@ _STRICTLY_POSITIVE_PARAMS = frozenset(
         "c_out_min",
         "c_out_esr_max",
         "esr_max",
+        "v_rwm",
     }
 )
 _NON_NEGATIVE_PARAMS = frozenset(
@@ -266,6 +275,8 @@ class Net(_Strict):
         surge_max: The highest a transient takes it; read by pin ratings.
         surge_min: The lowest a transient takes it.
         current: The most a track carries.
+        failsafe: The level a signal must rest at when nothing drives it.
+        external: Whether the net goes off the board to outside wiring.
     """
 
     role: Literal["power", "ground", "signal"]
@@ -276,6 +287,8 @@ class Net(_Strict):
     surge_max: Volts | None = None
     surge_min: Volts | None = None
     current: Amps | None = None
+    failsafe: Literal["high", "low"] | None = None
+    external: bool = False
 
     @model_validator(mode="after")
     def _power_has_a_voltage(self, info: ValidationInfo) -> Net:
@@ -321,6 +334,8 @@ class Net(_Strict):
             and self.surge_min.value > bottom.value
         ):
             raise ValueError("a net's surge_min is above its lowest steady value")
+        if self.failsafe is not None and self.role != "signal":
+            raise ValueError("failsafe applies only to signal nets")
         return self
 
 

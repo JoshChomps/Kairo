@@ -88,7 +88,15 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from kairo.library.grounding import Grounded, GroundedPin
-from kairo.library.kinds import DIODES, PASSIVES, TERMINAL_LIBRARIES
+from kairo.library.kinds import (
+    is_diode,
+    is_external_connector,
+    is_led,
+    is_protection,
+    is_terminal,
+    is_testpoint,
+    passive_kind,
+)
 from kairo.units import QuantityError, parse_quantity
 
 I2C = "NXP UM10204, I2C-bus specification, section 3.1.1"
@@ -119,6 +127,14 @@ TWO_OUTPUTS = (
     "the pins' types in KiCad: two outputs on one net drive it against each other"
 )
 HV_SELV = "IEC 62368-1 ES1 DC limit (60 V) and IPC-2221"
+REVERSE_POLARITY = (
+    "TI SLVSFC9C / system input protection: external power inlets require "
+    "reverse-polarity blocking or an explicitly rated reverse-blocking device"
+)
+PARTIAL_POWER = (
+    "TI SCBA004 & partial power-down practice: tri-state or cross-domain inputs float "
+    "during power sequencing or Ioff Hi-Z without a pull resistor"
+)
 
 #: Pin names that mark an I2C line. Matched whole, without regard to case.
 _I2C_NAMES = frozenset({"SDA", "SCL"})
@@ -126,9 +142,6 @@ _I2C_NAMES = frozenset({"SDA", "SCL"})
 _FEEDBACK_NAMES = frozenset({"FB", "VFB", "ADJ", "FEEDBACK"})
 #: Pin names that mark a USB data line.
 _USB_DATA = frozenset({"D+", "D-", "DP", "DM", "DN"})
-#: KiCad libraries of parts made to absorb a discharge.
-_PROTECTION_LIBRARIES = frozenset({"Power_Protection"})
-_PROTECTION_SYMBOLS = frozenset({"Device:D_TVS", "Device:D_TVS_Dual_AAC"})
 #: A word of a pin's name that marks a UART's transmit or receive line:
 #: TX, TXD, U0TXD, TXD1 (and RX alike), the word split off at any mark.
 _UART = re.compile(r"^U?\d*(TX|RX)D?\d*$")
@@ -136,10 +149,6 @@ _UART = re.compile(r"^U?\d*(TX|RX)D?\d*$")
 _NEED_ROLES = 8
 #: A capacitor of at least this many farads is taken as bulk (A205).
 _BULK_FARADS = 10e-6
-#: Libraries whose parts bring a supply onto the board. Test points are
-#: places to probe, not to feed, and KiCad keeps its own in the Connector
-#: library (Connector:TestPoint), so they are told apart by name.
-_INLETS = frozenset({"Connector", "Connector_Generic"})
 #: Pin names that hold a chip in reset or turn it on, matched whole after
 #: the marks KiCad and makers put on an active-low name are taken off.
 _CONTROL_NAMES = frozenset(
@@ -245,10 +254,29 @@ def review_design(grounded: Grounded) -> Review:
     grounds = {name for name, net in design.nets.items() if net.role == "ground"}
 
     def kind(ref: str) -> str:
-        return PASSIVES.get(design.components[ref].lib_id, ("", ""))[0]
+        part = design.components[ref]
+        pk = passive_kind(part.lib_id, part.params)
+        return pk[0] if pk is not None else ""
 
-    def library(ref: str) -> str:
-        return design.components[ref].lib_id.partition(":")[0]
+    def terminal(ref: str) -> bool:
+        part = design.components[ref]
+        return is_terminal(part.lib_id, part.params)
+
+    def testpoint(ref: str) -> bool:
+        part = design.components[ref]
+        return is_testpoint(part.lib_id, part.params)
+
+    def protection(ref: str) -> bool:
+        part = design.components[ref]
+        return is_protection(part.lib_id, part.params)
+
+    def led_part(ref: str) -> bool:
+        part = design.components[ref]
+        return is_led(part.lib_id, part.params)
+
+    def diode_part(ref: str) -> bool:
+        part = design.components[ref]
+        return is_diode(part.lib_id, part.params)
 
     def could_pull(net: str) -> bool:
         # Any two-pin part but a capacitor may lead to a supply: a
@@ -263,19 +291,19 @@ def review_design(grounded: Grounded) -> Review:
         return (
             len(nets_of[ref]) == 2
             and not kind(ref)
-            and design.components[ref].lib_id not in DIODES
-            and library(ref) not in TERMINAL_LIBRARIES
+            and not diode_part(ref)
+            and not terminal(ref)
         )
 
     def leaves_the_board(net: str) -> bool:
-        return any(library(pin.ref) in TERMINAL_LIBRARIES for pin in on_net[net])
+        return any(terminal(pin.ref) and not testpoint(pin.ref) for pin in on_net[net])
 
     faults: list[Remark] = []
     suggestions: list[Remark] = []
 
     for net, pins in on_net.items():
         # A connector's pin may be named from either side of the cable.
-        on_chips = [p for p in pins if library(p.ref) not in TERMINAL_LIBRARIES]
+        on_chips = [p for p in pins if not terminal(p.ref)]
         senders = sorted(
             {
                 f"{p.ref}.{p.pin.name}"
@@ -341,7 +369,7 @@ def review_design(grounded: Grounded) -> Review:
             p
             for p in pins
             if p.pin.electrical_type == "input"
-            and library(p.ref) not in TERMINAL_LIBRARIES
+            and not terminal(p.ref)
             and _control(p.pin.name)
         ]
         # Only inputs and capacitors: nothing drives the net or pulls it.
@@ -427,7 +455,7 @@ def review_design(grounded: Grounded) -> Review:
                 p
                 for p in on_rail
                 if p.pin.electrical_type == "power_in"
-                and library(p.ref) not in TERMINAL_LIBRARIES
+                and not terminal(p.ref)
                 and any(
                     other.net in grounds and other.pin.electrical_type == "power_in"
                     for other in pins_of[p.ref]
@@ -441,16 +469,10 @@ def review_design(grounded: Grounded) -> Review:
             if not fed or any(may_be_a_capacitor(ref) for ref in to_ground):
                 continue
             inlets = sorted(
-                {
-                    p.ref
-                    for p in on_rail
-                    if library(p.ref) in _INLETS
-                    and "TestPoint" not in design.components[p.ref].lib_id
-                }
+                {p.ref for p in on_rail if terminal(p.ref) and not testpoint(p.ref)}
             )
             made_here = any(
-                p.pin.electrical_type == "power_out"
-                and library(p.ref) not in TERMINAL_LIBRARIES
+                p.pin.electrical_type == "power_out" and not terminal(p.ref)
                 for p in on_rail
             )
             sizes = [_farads(grounded, ref) for ref in capacitors]
@@ -538,8 +560,7 @@ def review_design(grounded: Grounded) -> Review:
         for ref, part in design.components.items():
             nets = nets_of.get(ref, [])
             if (
-                part.lib_id in DIODES
-                and "LED" in part.lib_id
+                led_part(ref)
                 and len(nets) == 2
                 and any(n in supplies for n in nets)
                 and any(n in grounds for n in nets)
@@ -583,15 +604,11 @@ def review_design(grounded: Grounded) -> Review:
         exposed = [
             p
             for p in pins
-            if library(p.ref) in TERMINAL_LIBRARIES
+            if terminal(p.ref)
             and p.pin.name.upper() in _USB_DATA
             and "USB" in design.components[p.ref].lib_id.upper()
         ]
-        protected = any(
-            library(p.ref) in _PROTECTION_LIBRARIES
-            or design.components[p.ref].lib_id in _PROTECTION_SYMBOLS
-            for p in pins
-        )
+        protected = any(protection(p.ref) for p in pins)
         if exposed and not protected and len(pins) > 1:
             suggestions.append(
                 Remark(
@@ -605,8 +622,201 @@ def review_design(grounded: Grounded) -> Review:
                     ESD,
                 )
             )
+        elif (
+            net not in supplies
+            and net not in grounds
+            and not protected
+            and len(pins) > 1
+        ):
+            ext_conns = sorted(
+                {
+                    p.ref
+                    for p in pins
+                    if is_external_connector(
+                        design.components[p.ref].lib_id, design.components[p.ref].params
+                    )
+                },
+                key=_natural,
+            )
+            marked_external = net in design.nets and design.nets[net].external
+            # A chip's own pin, typed by its symbol: diodes, relays, jumpers
+            # and passives have passive pins and are not what an ESD clamp
+            # protects.
+            chip_pins = sorted(
+                f"{p.ref}.{p.pin.name or p.pin.number}"
+                for p in pins
+                if p.pin.electrical_type != "passive"
+                and not terminal(p.ref)
+                and not kind(p.ref)
+                and not protection(p.ref)
+                and not diode_part(p.ref)
+            )
+            if (ext_conns or marked_external) and chip_pins:
+                where_conn = ext_conns[0] if ext_conns else "off-board wiring"
+                suggestions.append(
+                    Remark(
+                        "suggestion",
+                        "S_EXTERNAL_SIGNAL_UNPROTECTED",
+                        net,
+                        f"{net} takes {', '.join(chip_pins[:3])} to {where_conn} "
+                        "with no TVS or ESD clamp on the net. Kairo would place an "
+                        "ESD clamp with its stand-off above the net's highest "
+                        "voltage at the connector",
+                        ESD,
+                    )
+                )
+
+    for net, pins in on_net.items():
+        if net in supplies or net in grounds or len(pins) < 2:
+            continue
+        # Only a connector that takes wiring off the board, or a net stated
+        # external: a header on the board (debug, jumper) usually feeds an
+        # input with a pull of its own inside the chip, and is not unplugged
+        # in use.
+        conns = sorted(
+            {
+                p.ref
+                for p in pins
+                if is_external_connector(
+                    design.components[p.ref].lib_id, design.components[p.ref].params
+                )
+            },
+            key=_natural,
+        )
+        if not conns and not (net in design.nets and design.nets[net].external):
+            continue
+        conns = conns or ["off-board wiring"]
+        has_pull_r = any(kind(p.ref) == "R" and len(nets_of[p.ref]) == 2 for p in pins)
+        has_driver = any(
+            not terminal(p.ref)
+            and p.pin.electrical_type
+            in ("output", "bidirectional", "tri_state", "power_out")
+            for p in pins
+        )
+        inputs = [
+            p for p in pins if not terminal(p.ref) and p.pin.electrical_type == "input"
+        ]
+        if inputs and not has_driver and not has_pull_r:
+            first = inputs[0]
+            name = first.pin.name or first.pin.number
+            suggestions.append(
+                Remark(
+                    "suggestion",
+                    "S_CONNECTOR_INPUT_NO_IDLE_PULL",
+                    net,
+                    f"{net} feeds input {first.ref}.{name} from connector "
+                    f"{', '.join(conns)} with no on-board driver or pull resistor, "
+                    "so unplugging the cable leaves the input floating. "
+                    "Kairo would add a weak idle pull resistor",
+                    FLOATING,
+                )
+            )
 
     if supplies:
+        ic_rails: dict[str, set[str]] = {
+            ref: {
+                p.net
+                for p in plist
+                if p.net in supplies and p.pin.electrical_type == "power_in"
+            }
+            for ref, plist in pins_of.items()
+            if not terminal(ref)
+        }
+        for net, pins in on_net.items():
+            if net in supplies or net in grounds or len(pins) < 2:
+                continue
+            if leaves_the_board(net):
+                continue
+            if any(kind(p.ref) == "R" and len(nets_of[p.ref]) == 2 for p in pins):
+                continue
+            inputs = [
+                p
+                for p in pins
+                if not terminal(p.ref) and p.pin.electrical_type == "input"
+            ]
+            drivers = [
+                p
+                for p in pins
+                if not terminal(p.ref)
+                and p.pin.electrical_type in ("output", "bidirectional", "tri_state")
+            ]
+            if not inputs or not drivers:
+                continue
+            tristate = [d for d in drivers if d.pin.electrical_type == "tri_state"]
+            # Different domains share no rail: a translator powered from
+            # both sides shares one with each and is not across a domain.
+            cross_domain = any(
+                ic_rails.get(d.ref)
+                and ic_rails.get(r.ref)
+                and not ic_rails[d.ref] & ic_rails[r.ref]
+                for d in drivers
+                for r in inputs
+            )
+            if tristate or cross_domain:
+                target = tristate[0] if tristate else drivers[0]
+                recv = inputs[0]
+                drv_rails = "/".join(sorted(ic_rails.get(target.ref, ())))
+                rcv_rails = "/".join(sorted(ic_rails.get(recv.ref, ())))
+                why = (
+                    f"{target.ref} is a tri-state driver"
+                    if tristate
+                    else f"{target.ref} ({drv_rails}) drives {recv.ref} ({rcv_rails}) "
+                    "across domains"
+                )
+                suggestions.append(
+                    Remark(
+                        "suggestion",
+                        "S_CROSS_DOMAIN_UNPULLED",
+                        net,
+                        f"{net} has no pull resistor and {why} feeding {recv.ref}."
+                        f"{recv.pin.name or recv.pin.number}; it will float during Hi-Z"
+                        " or partial power-down. Kairo would add a fail-safe pull",
+                        PARTIAL_POWER,
+                    )
+                )
+
+        for net in sorted(supplies):
+            on_rail = on_net.get(net, [])
+            ext_inlets = sorted(
+                {
+                    p.ref
+                    for p in on_rail
+                    if is_external_connector(
+                        design.components[p.ref].lib_id, design.components[p.ref].params
+                    )
+                },
+                key=_natural,
+            )
+            marked_ext = net in design.nets and design.nets[net].external
+            if not ext_inlets and not marked_ext:
+                continue
+            has_chip_load = any(
+                p.pin.electrical_type == "power_in" and not terminal(p.ref)
+                for p in on_rail
+            )
+            if not has_chip_load:
+                continue
+            has_rev_block = any(
+                diode_part(p.ref)
+                or design.components[p.ref].params.get("v_rev_max") is not None
+                or _channel(grounded, p.ref) == "p"
+                for p in on_rail
+            )
+            if not has_rev_block:
+                src_name = ext_inlets[0] if ext_inlets else "external supply"
+                suggestions.append(
+                    Remark(
+                        "suggestion",
+                        "S_INLET_NO_REVERSE_POLARITY",
+                        net,
+                        f"{net} enters via {src_name} and feeds chips directly with no "
+                        "series diode, P-FET blocker, or reverse-polarity rating "
+                        "(v_rev_max). Kairo would add reverse-polarity protection or "
+                        "state the input device's v_rev_max rating",
+                        REVERSE_POLARITY,
+                    )
+                )
+
         for remark in _bypassed_switches(grounded, pins_of, grounds):
             (faults if remark.kind == "fault" else suggestions).append(remark)
         suggestions += _shared_sense_paths(grounded, on_net, grounds)
@@ -615,9 +825,7 @@ def review_design(grounded: Grounded) -> Review:
             net
             for net in sorted(supplies | grounds)
             if len(on_net.get(net, [])) >= 2
-            and not any(
-                "TestPoint" in design.components[p.ref].lib_id for p in on_net[net]
-            )
+            and not any(testpoint(p.ref) for p in on_net[net])
         ]
         if untested:
             suggestions.append(
@@ -638,8 +846,7 @@ def review_design(grounded: Grounded) -> Review:
             net
             for net in sorted(supplies)
             if any(
-                p.pin.electrical_type == "power_out"
-                and library(p.ref) not in TERMINAL_LIBRARIES
+                p.pin.electrical_type == "power_out" and not terminal(p.ref)
                 for p in on_net.get(net, [])
             )
         ]
@@ -652,12 +859,7 @@ def review_design(grounded: Grounded) -> Review:
                 if kind(p.ref) == "R" and len(nets_of[p.ref]) == 2
                 for other in nets_of[p.ref]
             }
-            return any(
-                "LED" in design.components[p.ref].lib_id
-                and design.components[p.ref].lib_id in DIODES
-                for n in near
-                for p in on_net.get(n, [])
-            )
+            return any(led_part(p.ref) for n in near for p in on_net.get(n, []))
 
         dark = [net for net in made if not lit(net)]
         if dark:
@@ -677,8 +879,7 @@ def review_design(grounded: Grounded) -> Review:
             net
             for net in made
             if any(
-                p.pin.electrical_type == "power_in"
-                and library(p.ref) not in TERMINAL_LIBRARIES
+                p.pin.electrical_type == "power_in" and not terminal(p.ref)
                 for p in on_net[net]
             )
         ]
@@ -697,7 +898,7 @@ def review_design(grounded: Grounded) -> Review:
                 )
             )
     if design.policy.prototype:
-        spare = _spare_io(grounded, kind, library)
+        spare = _spare_io(grounded, kind, terminal)
         if spare:
             suggestions.append(
                 Remark(
@@ -788,13 +989,13 @@ def _channel(grounded: Grounded, ref: str) -> Literal["n", "p"] | None:
 def _spare_io(
     grounded: Grounded,
     kind: Callable[[str], str],
-    library: Callable[[str], str],
+    terminal: Callable[[str], bool],
 ) -> list[str]:
     """A chip's bidirectional pins the design leaves open, as ``REF.NAME``."""
     spare: list[str] = []
     # A drawn schematic gives its open pins' names and types itself.
     for open_pin in grounded.open_pins:
-        if kind(open_pin.ref) or library(open_pin.ref) in TERMINAL_LIBRARIES:
+        if kind(open_pin.ref) or terminal(open_pin.ref):
             continue
         if open_pin.pin.electrical_type == "bidirectional":
             spare.append(f"{open_pin.ref}.{open_pin.pin.name or open_pin.pin.number}")
@@ -803,7 +1004,7 @@ def _spare_io(
             break
         ref, _, number = entry.partition(".")
         symbol = grounded.symbols.get(ref)
-        if symbol is None or kind(ref) or library(ref) in TERMINAL_LIBRARIES:
+        if symbol is None or kind(ref) or terminal(ref):
             continue
         pin = next(
             (p for p in symbol.pins if number in (p.number, p.name)),
@@ -879,8 +1080,10 @@ def _conduction(
     for ref, pins in pins_of.items():
         if ref in skip:
             continue
-        lib_id = design.components[ref].lib_id
-        kind = PASSIVES.get(lib_id, ("", ""))[0]
+        part = design.components[ref]
+        lib_id = part.lib_id
+        pk = passive_kind(lib_id, part.params)
+        kind = pk[0] if pk is not None else ""
         names = {pin.pin.name.upper(): pin.net for pin in pins}
         nets = sorted({pin.net for pin in pins})
         if kind in ("R", "L") or lib_id.startswith(_CONDUCTORS):
@@ -1038,8 +1241,12 @@ def _shared_sense_paths(
         found = {
             pin.ref
             for pin in on_net.get(net, [])
-            if design.components[pin.ref].lib_id.partition(":")[0] in TERMINAL_LIBRARIES
-            and "TestPoint" not in design.components[pin.ref].lib_id
+            if is_terminal(
+                design.components[pin.ref].lib_id, design.components[pin.ref].params
+            )
+            and not is_testpoint(
+                design.components[pin.ref].lib_id, design.components[pin.ref].params
+            )
         }
         return sorted(found, key=_natural)
 
@@ -1047,7 +1254,9 @@ def _shared_sense_paths(
         pins = [p for p in grounded.pins if p.ref == ref]
         if part.lib_id.startswith("Device:R_Shunt"):
             force = sorted({p.net for p in pins if p.pin.number in ("1", "4")})
-        elif PASSIVES.get(part.lib_id, ("", ""))[0] == "R":
+        elif (pk := passive_kind(part.lib_id, part.params)) is not None and pk[
+            0
+        ] == "R":
             ohms = _ohms(grounded, ref)
             if ohms is None or ohms > _SENSE_OHMS:
                 continue

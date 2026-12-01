@@ -236,11 +236,14 @@ TOOL_DOCS: dict[str, ToolDoc] = {
     ),
     "parts": ToolDoc(
         what=(
-            "Catalogue parts and datasheet PDFs: find, fetch_datasheet, "
-            "read_datasheet, save (propose+ tier)."
+            "Real parts: find (catalogue, with KiCad symbol/footprint), lookup "
+            "(one part: listing, KiCad match, stock, price, lifecycle), "
+            "fetch_datasheet, read_datasheet, save (propose+ tier)."
         ),
         needs=(
-            "action; kind+value or queries for find; part/url for fetch; "
+            "action; kind+value or queries for find; part (a number or a "
+            "Mouser/DigiKey/LCSC/JLCPCB link) for lookup; "
+            "part/url for fetch; "
             "file for read_datasheet; record for save."
         ),
         limits=(
@@ -1168,6 +1171,7 @@ def build_server(settings: Settings) -> MCPServer:
             "allowed_roots": [str(r) for r in settings.allowed_roots],
             "cache_dir": str(settings.cache_dir),
             "programs": _programs(settings),
+            "distributors": design_tools.distributors_set_up(),
         }
 
     def recent_calls(
@@ -1308,6 +1312,8 @@ def build_server(settings: Settings) -> MCPServer:
                 **_find_filters(filters),
                 limit=limit,
             )
+        if action == "lookup":
+            return design_tools.lookup_part(_require(part, "part", action))
         if action == "fetch_datasheet":
             return design_tools.fetch_datasheet(part=part, url=url)
         if action == "read_datasheet":
@@ -1342,7 +1348,7 @@ def build_server(settings: Settings) -> MCPServer:
         )
 
     def parts_read_tool(
-        action: Literal["find", "fetch_datasheet", "read_datasheet"],
+        action: Literal["find", "lookup", "fetch_datasheet", "read_datasheet"],
         kind: str | None = None,
         value: str | None = None,
         filters: dict[str, Any] | None = None,
@@ -1370,7 +1376,7 @@ def build_server(settings: Settings) -> MCPServer:
         )
 
     def parts_propose_tool(
-        action: Literal["find", "fetch_datasheet", "read_datasheet", "save"],
+        action: Literal["find", "lookup", "fetch_datasheet", "read_datasheet", "save"],
         kind: str | None = None,
         value: str | None = None,
         filters: dict[str, Any] | None = None,

@@ -42,10 +42,13 @@ from pydantic import ValidationError
 from kairo.ir import Design
 from kairo.kicad.netlist import Component, Net, Netlist
 from kairo.library.grounding import Grounded, GroundedPin
+from kairo.library.kinds import passive_kind
 from kairo.library.reader import Pin
-from kairo.parts.catalogue import Catalogue
+from kairo.parts.catalogue import Catalogue, CataloguePart
+from kairo.parts.distributors import same_number
 from kairo.parts.fill import Filled, Remembered, fill, fill_from_store
 from kairo.parts.store import PartStore
+from kairo.units import QuantityError, parse_quantity
 
 #: What the caller may state about a drawn schematic.
 FACT_KEYS = ("nets", "components", "loads", "requirements", "policy")
@@ -92,6 +95,8 @@ class Drawn:
             number, if there is a catalogue.
         remembered: What the parts store did for them, if there is
             a store.
+        values_read: Passives whose value carried their ratings too
+            (``10uF_25V_X5R``), each with the value read from it.
     """
 
     grounded: Grounded
@@ -99,6 +104,7 @@ class Drawn:
     numbered: dict[str, str] = field(default_factory=dict[str, str])
     filled: Filled | None = None
     remembered: Remembered | None = None
+    values_read: dict[str, str] = field(default_factory=dict[str, str])
 
 
 def design_name(text: str) -> str:
@@ -295,10 +301,15 @@ def read_drawn(
     stated_parts = _mapping(facts.get("components"), "components")
 
     components: dict[str, dict[str, Any]] = {}
+    values_read: dict[str, str] = {}
     for part in netlist.components:
         entry: dict[str, Any] = {"lib_id": part.lib_id}
         if part.value:
             entry["value"] = part.value
+            leading = _leading_value(part.lib_id, part.value)
+            if leading is not None:
+                entry["value"] = leading
+                values_read[part.ref] = f"{leading}, from its value {part.value!r}"
         if _LIB_ID.fullmatch(part.footprint):
             entry["footprint"] = part.footprint
         components[part.ref] = entry
@@ -317,10 +328,15 @@ def read_drawn(
             )
         components[ref].update(given)
     numbered: dict[str, str] = {}
+    crossed: list[str] = []
     for part in netlist.components:
         entry = components[part.ref]
         stated = entry.get("params", {})
         found = part_numbers(part)
+        if catalogue is not None:
+            clash = _code_clash(part.ref, found, catalogue)
+            if clash is not None:
+                crossed.append(clash)
         if not found or not isinstance(stated, dict) or "mpn" in stated:
             continue
         # Where a part gives both, the one the catalogue holds is the
@@ -394,6 +410,7 @@ def read_drawn(
     filled: Filled | None = None
     if catalogue is not None:
         data, filled = fill(data, catalogue)
+        filled.mismatched[:0] = crossed
     try:
         design = Design.model_validate(data)
     except ValidationError as exc:
@@ -421,7 +438,91 @@ def read_drawn(
         numbered,
         filled,
         remembered,
+        values_read,
     )
+
+
+def _leading_value(lib_id: str, value: str) -> str | None:
+    """A passive's value that carries its ratings too, as its value alone.
+
+    Many projects write a capacitor's value as ``10uF_25V_X5R`` or a
+    resistor's as ``4.7k 1%``. The first word is the value; the rest are
+    the part's other figures, which this does not read. Only a value that
+    does not read as a quantity whole, and whose first word reads as one
+    in the part's own unit, is shortened: ``100n`` is left as it is.
+
+    Returns:
+        The first word, or ``None`` when the value needs no shortening or
+        its first word is not a quantity of the part's kind.
+    """
+    kind = passive_kind(lib_id)
+    if kind is None:
+        return None
+    unit = kind[1]
+    try:
+        parse_quantity(value, unit, bare=True)
+        return None
+    except QuantityError:
+        pass
+    first = re.split(r"[_\s/]+", value.strip(), maxsplit=1)[0]
+    if not first or first == value.strip():
+        return None
+    try:
+        parse_quantity(first, unit, bare=True)
+    except QuantityError:
+        return None
+    return first
+
+
+def _code_clash(
+    ref: str, found: Sequence[tuple[str, str]], catalogue: Catalogue
+) -> str | None:
+    """A part whose LCSC code is another part than its maker's number, or None.
+
+    An assembler fits the part its LCSC code names, whatever the maker's
+    number says, so a code copied from the wrong row puts another part on
+    the board: a 0603 capacitor on 0805 pads, an OR gate for an AND gate.
+    Only a code the catalogue holds can be judged; any other says nothing.
+    Another maker's part of the same kind, value and package (a common
+    resistor from a second maker) is an equivalent, not a fault, when the
+    catalogue lists both.
+    """
+    makers = [(n, w) for n, w in found if not _LCSC_NUMBER.fullmatch(n)]
+    codes = [(n, w) for n, w in found if _LCSC_NUMBER.fullmatch(n)]
+    if not makers or not codes:
+        return None
+    maker, _ = makers[0]
+    code, where = codes[0]
+    listed = catalogue.lookup(code)
+    if listed is None or same_number(listed.mpn, maker):
+        return None
+    meant = catalogue.lookup(maker)
+    if (
+        meant is not None
+        and meant.kind == listed.kind
+        and meant.package.lower() == listed.package.lower()
+        and meant.value is not None
+        and listed.value is not None
+        and abs(meant.value - listed.value) <= 1e-6 * abs(meant.value)
+    ):
+        return None
+    differs = (
+        f"{maker} is {_said(meant)}"
+        if meant is not None
+        else f"the catalogue does not list {maker} to compare"
+    )
+    return (
+        f"{ref}: its field {where!r} gives {code}, which the catalogue lists "
+        f"as {listed.mpn} ({_said(listed)}), not {maker} ({differs}): an "
+        f"assembler would fit {listed.mpn}. Correct the code, or the part "
+        "number if the code is the part meant"
+    )
+
+
+def _said(part: CataloguePart) -> str:
+    """A catalogue part in a few words: kind, value and package."""
+    value = f" {part.value:.4g}" if part.value is not None else ""
+    return f"a {part.kind}{value}, {part.package}"
 
 
 def _problems(exc: ValidationError) -> str:

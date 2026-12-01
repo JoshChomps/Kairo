@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from kairo.ir.models import PARAMETERS
-from kairo.library.kinds import DIODES, PASSIVES
+from kairo.library.kinds import is_led, passive_kind
 from kairo.parts.catalogue import SOURCE, Catalogue, CataloguePart
 from kairo.parts.store import PartsError, PartStore
 from kairo.units import Quantity, QuantityError, format_quantity, parse_quantity
@@ -98,7 +98,7 @@ def fill(design: dict[str, Any], catalogue: Catalogue) -> tuple[dict[str, Any], 
         if not isinstance(params, dict) or not isinstance(params.get("mpn"), str):
             continue
         number = params["mpn"]
-        kind = _kind(str(part.get("lib_id", "")))
+        kind = _kind(str(part.get("lib_id", "")), params)
         if kind is None:
             # A chip: a listing's figures for one are for choosing it and
             # do not say which are limits, so none is taken.
@@ -133,11 +133,12 @@ def fill(design: dict[str, Any], catalogue: Catalogue) -> tuple[dict[str, Any], 
     return out, notes
 
 
-def _kind(lib_id: str) -> tuple[str, str] | None:
-    letter = PASSIVES.get(lib_id, ("", ""))[0]
+def _kind(lib_id: str, params: Any = None) -> tuple[str, str] | None:
+    stated = params if isinstance(params, dict) else None
+    letter = (passive_kind(lib_id, stated) or ("", ""))[0]
     if letter in _KINDS:
         return _KINDS[letter]
-    if lib_id in DIODES and "LED" in lib_id:
+    if is_led(lib_id, stated):
         return ("led", "V")
     return None
 

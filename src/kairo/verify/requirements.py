@@ -18,7 +18,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -62,8 +62,8 @@ from kairo.ir import (
     RailVoltage,
     Setting,
 )
-from kairo.library.grounding import Grounded
-from kairo.library.kinds import PASSIVES, TERMINAL_LIBRARIES
+from kairo.library.grounding import Grounded, GroundedPin
+from kairo.library.kinds import is_terminal, passive_kind
 from kairo.parts import PartsError, PartStore
 from kairo.power.tree import Draw, PowerTree, Regulator, build_tree, resistance
 from kairo.units import Quantity, parse_quantity
@@ -216,16 +216,35 @@ def evaluate_requirements(
             judged(lambda reg=regulator: _current_limit(reg, grounded, tree))
         judged(lambda reg=regulator: _stability(reg, grounded, tree, store))
     rated = [ref for ref, part in design.components.items() if part.pin_ratings]
-    if rated:
+    has_rwm = any(
+        part.quantity("v_rwm") is not None for part in design.components.values()
+    )
+    clamps: list[Clamp] = []
+    follow: dict[str, tuple[str, str]] = {}
+    base_ranges: dict[str, Given | None] = {}
+    reach: dict[str, Reach] = {}
+    used_pin_defaults: tuple[str, ...] = ()
+    if rated or has_rwm:
         with collecting() as used:
-            reach = net_reach(grounded, _rail_ranges(grounded, tree))
+            base_ranges = _rail_ranges(grounded, tree)
+            reach = net_reach(grounded, base_ranges)
+        used_pin_defaults = tuple(used)
         clamps = clamps_of(grounded)
         follow = followers(grounded)
+    if rated:
+        off_cache: dict[str, dict[str, Reach]] = {}
         for ref in rated:
             result = _pin_ratings(ref, grounded, reach, clamps, follow)
-            if used:
-                result = _on_defaults(result, tuple(used))
+            result = _backpower_check(
+                ref, grounded, result, base_ranges, clamps, follow, off_cache
+            )
+            if used_pin_defaults:
+                result = _on_defaults(result, used_pin_defaults)
             results.append(result)
+    if has_rwm:
+        results.extend(_tvs_standoffs(grounded, reach))
+    results.extend(_failsafe_states(grounded))
+    results.extend(_logic_levels(grounded))
     with collecting() as used:
         stressed = _voltage_ratings(grounded, tree)
     if stressed is not None:
@@ -1412,7 +1431,8 @@ def _attenuation(
         nets_of.setdefault(pin.ref, []).append(pin.net)
 
     def passive(ref: str) -> str:
-        return PASSIVES.get(design.components[ref].lib_id, ("", ""))[0]
+        part = design.components[ref]
+        return (passive_kind(part.lib_id, part.params) or ("", ""))[0]
 
     on_output = sorted({pin.ref for pin in grounded.net_pins(requirement.output)})
     resistors = [
@@ -1433,7 +1453,9 @@ def _attenuation(
         for ref in on_output
         if ref not in resistors
         and ref not in capacitors
-        and design.components[ref].lib_id.partition(":")[0] not in TERMINAL_LIBRARIES
+        and not is_terminal(
+            design.components[ref].lib_id, design.components[ref].params
+        )
     ]
     if len(resistors) != 1 or len(capacitors) != 1 or others:
         found = (
@@ -1876,7 +1898,13 @@ def _programmed(
     resistors = [
         p.ref
         for p in on_net
-        if PASSIVES.get(design.components[p.ref].lib_id, ("", ""))[0] == "R"
+        if (
+            passive_kind(
+                design.components[p.ref].lib_id, design.components[p.ref].params
+            )
+            or ("", "")
+        )[0]
+        == "R"
         and len(joined[p.ref]) == 2
         and (joined[p.ref] - {net}) <= grounds
     ]
@@ -2000,7 +2028,13 @@ def _holdup(
     banks: dict[str, list[str]] = {}
     for ref, nets in joined.items():
         if (
-            PASSIVES.get(design.components[ref].lib_id, ("", ""))[0] == "C"
+            (
+                passive_kind(
+                    design.components[ref].lib_id, design.components[ref].params
+                )
+                or ("", "")
+            )[0]
+            == "C"
             and net in nets
             and len(nets) == 2
             and (nets - {net}) <= grounds
@@ -2124,7 +2158,11 @@ def _capacitance(
         ref
         for ref, joined in nets.items()
         if joined == {first, second}
-        and PASSIVES.get(design.components[ref].lib_id, ("", ""))[0] == "C"
+        and (
+            passive_kind(design.components[ref].lib_id, design.components[ref].params)
+            or ("", "")
+        )[0]
+        == "C"
     ]
     wanted = requirement.value.value
     if not capacitors:
@@ -2687,7 +2725,11 @@ def _stability(
     capacitors = [
         c
         for c, nets in joined.items()
-        if PASSIVES.get(design.components[c].lib_id, ("", ""))[0] == "C"
+        if (
+            passive_kind(design.components[c].lib_id, design.components[c].params)
+            or ("", "")
+        )[0]
+        == "C"
         and net in nets
         and len(nets) == 2
         and nets - {net} <= grounds
@@ -2847,7 +2889,11 @@ def _adjustable(
     resistors = {
         r: nets
         for r, nets in joined.items()
-        if PASSIVES.get(design.components[r].lib_id, ("", ""))[0] == "R"
+        if (
+            passive_kind(design.components[r].lib_id, design.components[r].params)
+            or ("", "")
+        )[0]
+        == "R"
         and len(nets) == 2
     }
     found: tuple[str, str] | None = None
@@ -2998,7 +3044,11 @@ def _divider(grounded: Grounded, ref: str, net: str) -> tuple[str, str] | None:
     resistors = {
         r: nets
         for r, nets in joined.items()
-        if PASSIVES.get(design.components[r].lib_id, ("", ""))[0] == "R"
+        if (
+            passive_kind(design.components[r].lib_id, design.components[r].params)
+            or ("", "")
+        )[0]
+        == "R"
         and len(nets) == 2
     }
     for middle in sorted(sense):
@@ -3588,7 +3638,11 @@ def _ripple(
     capacitors = [
         ref
         for ref, nets in joined.items()
-        if PASSIVES.get(design.components[ref].lib_id, ("", ""))[0] == "C"
+        if (
+            passive_kind(design.components[ref].lib_id, design.components[ref].params)
+            or ("", "")
+        )[0]
+        == "C"
         and net in nets
         and len(nets) == 2
         and (nets - {net}) <= grounds
@@ -3760,3 +3814,311 @@ def _ripple(
         results=tuple(results),
         where=where,
     )
+
+
+def _backpower_check(
+    ref: str,
+    grounded: Grounded,
+    result: RequirementResult,
+    base_ranges: Mapping[str, Given | None],
+    clamps: list[Clamp],
+    follow: dict[str, tuple[str, str]],
+    off_cache: dict[str, dict[str, Reach]],
+) -> RequirementResult:
+    """Check relative pin ratings when an attached supply rail is off (0 V)."""
+    if len(base_ranges) < 2:
+        return result
+    design = grounded.design
+    part = design.components[ref]
+    i_off = part.params.get("i_off")
+    if isinstance(i_off, str) and i_off.strip().lower() == "true":
+        return result
+    on = [pin for pin in grounded.pins if pin.ref == ref]
+    power_rails = {
+        pin.net
+        for pin in on
+        if pin.net in base_ranges
+        and (
+            pin.pin.electrical_type == "power_in"
+            or (
+                (net_obj := design.nets.get(pin.net)) is not None
+                and net_obj.role == "power"
+            )
+        )
+    }
+    if not power_rails:
+        return result
+    extra_fails: list[str] = []
+    for name, rating in part.pin_ratings.items():
+        if rating.to is None or rating.max is None:
+            continue
+        base_nets = [
+            pin.net
+            for pin in on
+            if pin.pin.name == rating.to and pin.net in power_rails
+        ]
+        if not base_nets:
+            continue
+        pin_nets = sorted({pin.net for pin in on if pin.pin.name == name})
+        for rail in sorted(set(base_nets)):
+            if rail not in off_cache:
+                off_ranges = dict(base_ranges)
+                off_ranges[rail] = Given(
+                    name=rail,
+                    value=Quantity(0.0, "V"),
+                    origin=f"{rail} unpowered (0 V)",
+                    tolerance=0.0,
+                    source="single-rail-off corner",
+                )
+                off_cache[rail] = net_reach(grounded, off_ranges)
+            off_reach = off_cache[rail]
+            for net in pin_nets:
+                if net == rail:
+                    continue
+                _, high = _relative(net, rail, off_reach, clamps, follow)
+                if high.value is not None and high.value > rating.max.value:
+                    extra_fails.append(
+                        f"when {rail} is off (0 V), {name} on {net} reaches "
+                        f"{high.value:g} V ({high.basis}), above "
+                        f"{rating.max.value:g} V from {rating.to}"
+                    )
+    if not extra_fails:
+        return result
+    joined_summary = result.summary + "; " + "; ".join(extra_fails)
+    resolve = tuple(
+        dict.fromkeys(
+            (
+                *result.to_resolve,
+                f"Prevent back-powering into {ref} when a supply is 0 V, or mark "
+                "i_off: 'true' if the part isolates pins when unpowered",
+            )
+        )
+    )
+    return RequirementResult(
+        result.index,
+        result.type,
+        "fail",
+        joined_summary,
+        (),
+        resolve,
+        result.results,
+        result.where,
+        result.on_defaults,
+    )
+
+
+def _failsafe_states(grounded: Grounded) -> list[RequirementResult]:
+    """Verify explicit Net.failsafe ('high'/'low') declarations have pull resistors."""
+    design = grounded.design
+    supplies = {name for name, net in design.nets.items() if net.role == "power"}
+    grounds = {name for name, net in design.nets.items() if net.role == "ground"}
+    joined: dict[str, set[str]] = {}
+    for pin in grounded.pins:
+        joined.setdefault(pin.ref, set()).add(pin.net)
+    out: list[RequirementResult] = []
+    for name, net in sorted(design.nets.items()):
+        if net.failsafe is None:
+            continue
+        targets = supplies if net.failsafe == "high" else grounds
+        expected_word = "a supply rail" if net.failsafe == "high" else "ground"
+        pull = [
+            ref
+            for ref, nets in joined.items()
+            if name in nets
+            and len(nets) == 2
+            and (
+                pk := passive_kind(
+                    design.components[ref].lib_id, design.components[ref].params
+                )
+            )
+            is not None
+            and pk[0] == "R"
+            and (nets - {name}) <= targets
+        ]
+        if pull:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "failsafe_state",
+                    "pass",
+                    f"{name} rests {net.failsafe} via {', '.join(sorted(pull))}",
+                    where=Where(net=name),
+                )
+            )
+        else:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "failsafe_state",
+                    "fail",
+                    f"{name} requires failsafe={net.failsafe}, but no resistor pulls "
+                    f"it to {expected_word}",
+                    to_resolve=(
+                        f"Add a pull-{'up' if net.failsafe == 'high' else 'down'} "
+                        f"resistor from {name} to {expected_word}",
+                    ),
+                    where=Where(net=name),
+                )
+            )
+    return out
+
+
+def _tvs_standoffs(
+    grounded: Grounded, reach: Mapping[str, Reach]
+) -> list[RequirementResult]:
+    """Verify stated TVS/ESD standoff voltages (v_rwm) exceed protected net maxima."""
+    design = grounded.design
+    grounds = {name for name, net in design.nets.items() if net.role == "ground"}
+    nets_of: dict[str, set[str]] = {}
+    for pin in grounded.pins:
+        nets_of.setdefault(pin.ref, set()).add(pin.net)
+    out: list[RequirementResult] = []
+    for ref, part in sorted(design.components.items()):
+        vrwm = part.quantity("v_rwm")
+        if vrwm is None:
+            continue
+        checked = sorted(n for n in nets_of.get(ref, set()) if n not in grounds)
+        failed: list[str] = []
+        unsure: list[str] = []
+        passed: list[str] = []
+        for net in checked:
+            r = reach.get(net)
+            if r is None or r.high.value is None:
+                unsure.append(f"{net}: upper voltage bound is not known")
+            elif r.high.value > vrwm.value:
+                failed.append(
+                    f"{net} reaches {r.high.value:g} V ({r.high.basis}) above {ref} "
+                    f"VRWM {vrwm.value:g} V"
+                )
+            else:
+                passed.append(f"{net} <= {r.high.value:g} V (VRWM {vrwm.value:g} V)")
+        if not checked:
+            continue
+        if failed:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "tvs_standoff",
+                    "fail",
+                    f"{ref}: " + "; ".join(failed),
+                    to_resolve=(
+                        f"Choose protection with v_rwm above max voltage on {ref}",
+                    ),
+                    where=Where(ref=ref),
+                )
+            )
+        elif unsure:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "tvs_standoff",
+                    "unverified",
+                    f"{ref}: " + "; ".join(unsure),
+                    missing=tuple(unsure),
+                    to_resolve=(
+                        f"State nominal/max voltages for {', '.join(checked)} "
+                        f"to verify {ref} VRWM",
+                    ),
+                    where=Where(ref=ref),
+                )
+            )
+        else:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "tvs_standoff",
+                    "pass",
+                    f"{ref}: " + "; ".join(passed),
+                    where=Where(ref=ref),
+                )
+            )
+    return out
+
+
+def _logic_levels(grounded: Grounded) -> list[RequirementResult]:
+    """Check stated VOL/VOH and VIL/VIH thresholds on shared signal nets."""
+    design = grounded.design
+    on_net: dict[str, list[GroundedPin]] = {}
+    for pin in grounded.pins:
+        on_net.setdefault(pin.net, []).append(pin)
+    out: list[RequirementResult] = []
+    for net_name, pins in sorted(on_net.items()):
+        net_obj = design.nets.get(net_name)
+        if net_obj is None or net_obj.role != "signal":
+            continue
+        drivers = [
+            p
+            for p in pins
+            if not is_terminal(
+                design.components[p.ref].lib_id, design.components[p.ref].params
+            )
+            and p.pin.electrical_type
+            in ("output", "bidirectional", "tri_state", "open_collector")
+        ]
+        receivers = [
+            p
+            for p in pins
+            if not is_terminal(
+                design.components[p.ref].lib_id, design.components[p.ref].params
+            )
+            and p.pin.electrical_type in ("input", "bidirectional")
+        ]
+        if not drivers or not receivers:
+            continue
+        failed: list[str] = []
+        ok_pairs = 0
+        for d in drivers:
+            dp = design.components[d.ref]
+            vol = dp.quantity("v_ol_max")
+            voh = dp.quantity("v_oh_min")
+            for r in receivers:
+                if r.ref == d.ref:
+                    continue
+                rp = design.components[r.ref]
+                vil = rp.quantity("v_il_max")
+                vih = rp.quantity("v_ih_min")
+                if vol is not None and vil is not None:
+                    if vol.value > vil.value:
+                        failed.append(
+                            f"{d.ref} v_ol_max {vol.value:g} V > "
+                            f"{r.ref} v_il_max {vil.value:g} V"
+                        )
+                    else:
+                        ok_pairs += 1
+                if (
+                    d.pin.electrical_type != "open_collector"
+                    and voh is not None
+                    and vih is not None
+                ):
+                    if voh.value < vih.value:
+                        failed.append(
+                            f"{d.ref} v_oh_min {voh.value:g} V < "
+                            f"{r.ref} v_ih_min {vih.value:g} V"
+                        )
+                    else:
+                        ok_pairs += 1
+        if failed:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "logic_levels",
+                    "fail",
+                    f"{net_name}: " + "; ".join(failed),
+                    to_resolve=(
+                        f"Check logic voltage compatibility or swap buffer "
+                        f"on {net_name}",
+                    ),
+                    where=Where(net=net_name),
+                )
+            )
+        elif ok_pairs:
+            out.append(
+                RequirementResult(
+                    -1,
+                    "logic_levels",
+                    "pass",
+                    f"{net_name}: {ok_pairs} logic threshold check(s) satisfied",
+                    where=Where(net=net_name),
+                )
+            )
+    return out

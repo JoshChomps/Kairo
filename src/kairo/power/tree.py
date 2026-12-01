@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from kairo.calc.catalogue import CATALOGUE
 from kairo.ir import Design
 from kairo.library.grounding import Grounded
-from kairo.library.kinds import PASSIVES, TERMINAL_LIBRARIES
+from kairo.library.kinds import is_terminal, passive_kind
 from kairo.units import Quantity, QuantityError, parse_quantity
 
 
@@ -173,7 +173,8 @@ def resistance(design: Design, ref: str) -> Quantity | None:
     part = design.components[ref]
     # A value with no unit says nothing of what the part is: "100n" on a
     # capacitor would read as a hundred nanoohms.
-    if PASSIVES.get(part.lib_id, ("", ""))[0] != "R":
+    pk = passive_kind(part.lib_id, part.params)
+    if pk is None or pk[0] != "R":
         return None
     value = part.value
     if value is None:
@@ -238,7 +239,13 @@ def build_tree(grounded: Grounded) -> PowerTree:
                 if pin_kind in ("power_out", "output")
                 for switched in [nets_of[ref][n]]
                 for other, joined in nets_of.items()
-                if PASSIVES.get(design.components[other].lib_id, ("", ""))[0] == "L"
+                if (
+                    pk := passive_kind(
+                        design.components[other].lib_id, design.components[other].params
+                    )
+                )
+                is not None
+                and pk[0] == "L"
                 and len(joined) == 2
                 and switched in joined.values()
                 for far in set(joined.values()) - {switched}
@@ -573,7 +580,13 @@ def _boost_stage(
     found = [
         (other, switched, diode, side["K"])
         for other, joined in nets_of.items()
-        if PASSIVES.get(design.components[other].lib_id, ("", ""))[0] == "L"
+        if (
+            pk := passive_kind(
+                design.components[other].lib_id, design.components[other].params
+            )
+        )
+        is not None
+        and pk[0] == "L"
         and len(joined) == 2
         and set(joined.values()) & inputs
         for switched in set(joined.values()) - inputs
@@ -624,7 +637,13 @@ def _integrated_boost_stage(
     coils = {
         other: joined
         for other, joined in nets_of.items()
-        if PASSIVES.get(design.components[other].lib_id, ("", ""))[0] == "L"
+        if (
+            pk := passive_kind(
+                design.components[other].lib_id, design.components[other].params
+            )
+        )
+        is not None
+        and pk[0] == "L"
         and len(joined) == 2
     }
     found = [
@@ -665,9 +684,13 @@ def _other_two_pin(
     with a supply pin is left to the supply-current pass.
     """
     part = design.components[ref]
-    kind = PASSIVES.get(part.lib_id, ("", ""))[0]
-    library = part.lib_id.partition(":")[0]
-    if kind == "C" or library in TERMINAL_LIBRARIES or "power_in" in types.values():
+    pk = passive_kind(part.lib_id, part.params)
+    kind = pk[0] if pk is not None else ""
+    if (
+        kind == "C"
+        or is_terminal(part.lib_id, part.params)
+        or "power_in" in types.values()
+    ):
         return
     first, second = nets
     for rail_net, other in ((first, second), (second, first)):

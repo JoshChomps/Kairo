@@ -185,6 +185,13 @@ def manifest(default_root: str | None, portable: bool = False) -> dict[str, obje
         "--tier",
         "${user_config.tier}",
     ]
+    # Distributor keys reach Kairo as environment values; one left blank
+    # is read as not set up.
+    environment = {
+        "MOUSER_API_KEY": "${user_config.mouser_api_key}",
+        "DIGIKEY_CLIENT_ID": "${user_config.digikey_client_id}",
+        "DIGIKEY_CLIENT_SECRET": "${user_config.digikey_client_secret}",
+    }
     if portable:
         # The shell runs the launcher, so it needs no executable bit kept.
         server: dict[str, object] = {
@@ -193,6 +200,7 @@ def manifest(default_root: str | None, portable: bool = False) -> dict[str, obje
             "mcp_config": {
                 "command": "/bin/sh",
                 "args": ["${__dirname}/launch.sh", *arguments],
+                "env": environment,
                 "platform_overrides": {
                     "win32": {
                         "command": "${__dirname}/launch.cmd",
@@ -207,7 +215,11 @@ def manifest(default_root: str | None, portable: bool = False) -> dict[str, obje
         server = {
             "type": "binary",
             "entry_point": shim,
-            "mcp_config": {"command": f"${{__dirname}}/{shim}", "args": arguments},
+            "mcp_config": {
+                "command": f"${{__dirname}}/{shim}",
+                "args": arguments,
+                "env": environment,
+            },
         }
         platforms = [sys.platform]
     return {
@@ -238,6 +250,36 @@ def manifest(default_root: str | None, portable: bool = False) -> dict[str, obje
                 ),
                 "required": True,
                 "default": "read",
+            },
+            "mouser_api_key": {
+                "type": "string",
+                "title": "Mouser API key (optional)",
+                "description": (
+                    "For live stock, price and lifecycle in parts lookup. A "
+                    "free key from Mouser's API hub."
+                ),
+                "sensitive": True,
+                "required": False,
+                "default": "",
+            },
+            "digikey_client_id": {
+                "type": "string",
+                "title": "DigiKey client ID (optional)",
+                "description": (
+                    "With the secret below, for live stock, price and "
+                    "lifecycle. An application at developer.digikey.com."
+                ),
+                "sensitive": True,
+                "required": False,
+                "default": "",
+            },
+            "digikey_client_secret": {
+                "type": "string",
+                "title": "DigiKey client secret (optional)",
+                "description": "The secret of the same DigiKey application.",
+                "sensitive": True,
+                "required": False,
+                "default": "",
             },
         },
         "compatibility": {"platforms": platforms},

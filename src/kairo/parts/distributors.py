@@ -653,6 +653,11 @@ class Distributors:
     folder: Path | None = None
     clock: Callable[[], float] = time.time
 
+    #: The environment names `from_environ` takes keys from, which an
+    #: extension must pass on from its settings. The locale names have
+    #: defaults and are left out.
+    KEYS = ("MOUSER_API_KEY", "DIGIKEY_CLIENT_ID", "DIGIKEY_CLIENT_SECRET")
+
     @classmethod
     def from_environ(
         cls, environ: Mapping[str, str], cache_dir: Path, opener: Opener = _http

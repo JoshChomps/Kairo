@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -115,42 +115,103 @@ def changed_since(start: Start) -> list[str]:
 
 
 def bundle_check(
-    bundle_dir: Path | None, offered: Iterable[str], version: str
+    bundle_dir: Path | None,
+    offered: Mapping[str, str],
+    version: str,
+    *,
+    environment: Iterable[str] = (),
+    tier: str | None = None,
+    listing: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compare an installed extension's manifest with what this server offers.
+    """Compare an installed extension with what this server offers.
+
+    The manifest's tool names, its one-line descriptions and the settings it
+    passes on are what Claude Desktop shows and sends, so a change to any of
+    them needs a rebuild. The local extension also caches each tier's tool
+    listing in ``shim-manifest.json`` and answers the client's first listing
+    from it, so a changed argument or description there is stale too.
 
     Args:
         bundle_dir: The folder the extension was unpacked into (the
             launcher passes its own folder), or ``None`` if Kairo was not
             started from an extension.
-        offered: The names of every tool this build has, at any tier.
+        offered: Every tool this build has, at any tier, with the one-line
+            description the manifest should carry.
         version: This build's version.
+        environment: The environment names Kairo reads that the extension
+            must pass on from its settings.
+        tier: The tier this server runs at, to pick the cached listing.
+        listing: This server's own tool listing, each tool as the JSON the
+            client receives, by name; ``None`` if it could not be read.
 
     Returns:
         ``status`` (``not_an_extension``, ``unreadable``, ``current`` or
-        ``rebuild``), and for a manifest that was read, the tools missing
-        from it and those it lists that this build lacks.
+        ``rebuild``), and for a manifest that was read: the tools missing
+        from it, those it lists that this build lacks, those it describes
+        differently, the environment names it does not pass on, and the
+        tools whose cached listing differs (``None`` when there is no cache
+        or no listing to compare it with).
     """
     if bundle_dir is None:
         return {"status": "not_an_extension"}
     manifest = bundle_dir / "manifest.json"
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        listed = {str(tool["name"]) for tool in data.get("tools", [])}
+        described = {
+            str(tool["name"]): str(tool.get("description", ""))
+            for tool in data.get("tools", [])
+        }
         built_as = str(data.get("version", ""))
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+        passed_on = set(data.get("server", {}).get("mcp_config", {}).get("env", {}))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return {"status": "unreadable", "manifest": str(manifest), "reason": str(exc)}
-    have = set(offered)
-    missing = sorted(have - listed)
-    extra = sorted(listed - have)
-    current = not missing and not extra and built_as == version
+    missing = sorted(set(offered) - set(described))
+    extra = sorted(set(described) - set(offered))
+    reworded = sorted(
+        name
+        for name in set(offered) & set(described)
+        if offered[name] != described[name]
+    )
+    unset = sorted(set(environment) - passed_on)
+    cached = _cached_listing(bundle_dir, tier, listing)
+    current = (
+        built_as == version
+        and not (missing or extra or reworded or unset)
+        and not cached
+    )
     return {
         "status": "current" if current else "rebuild",
         "manifest": str(manifest),
         "manifest_version": built_as,
         "missing_from_manifest": missing,
         "only_in_manifest": extra,
+        "described_differently": reworded,
+        "settings_not_passed_on": unset,
+        "cached_listing_differs": cached,
     }
+
+
+def _cached_listing(
+    bundle_dir: Path, tier: str | None, listing: Mapping[str, Any] | None
+) -> list[str] | None:
+    """The tools whose cached listing differs from this server's own.
+
+    ``None`` when the extension keeps no cache (the portable one), the cache
+    cannot be read, or there is nothing to compare it with: not observed,
+    so not counted against the extension.
+    """
+    if tier is None or listing is None:
+        return None
+    try:
+        data = json.loads((bundle_dir / "shim-manifest.json").read_text("utf-8"))
+        tools = data["tiers"][tier]["tools"]
+        cached = {str(tool["name"]): tool for tool in tools}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    # Through JSON, so a tuple and a list or 1 and 1.0 compare as the
+    # client would see them.
+    live = json.loads(json.dumps(dict(listing)))
+    return sorted(n for n in set(live) | set(cached) if live.get(n) != cached.get(n))
 
 
 def describe(start: Start) -> dict[str, Any]:

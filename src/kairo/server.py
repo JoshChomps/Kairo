@@ -63,6 +63,7 @@ from kairo.library import (
 )
 from kairo.library.resolve import pin_form
 from kairo.library.tables import Kind
+from kairo.parts.distributors import Distributors
 from kairo.refusal import refusal
 from kairo.spice.circuit import Engine
 from kairo.spice.engines import find_simulator
@@ -1160,12 +1161,31 @@ def build_server(settings: Settings) -> MCPServer:
 
         return call
 
+    def own_listing() -> dict[str, Any] | None:
+        # Tools run in a worker thread; the listing is async, so it is
+        # fetched back on the event loop. Outside one, it is not observed.
+        try:
+            listed = anyio.from_thread.run(server.list_tools)
+        except RuntimeError:
+            return None
+        return {
+            tool.name: tool.model_dump(by_alias=True, exclude_none=True)
+            for tool in listed
+            if tool.name != "kairo_start"
+        }
+
     def server_info() -> dict[str, Any]:
+        bundle = settings.bundle_dir
         return {
             "version": __version__,
             **provenance.describe(started),
             "extension": provenance.bundle_check(
-                settings.bundle_dir, TOOL_DOCS, __version__
+                bundle,
+                {name: doc.what for name, doc in TOOL_DOCS.items()},
+                __version__,
+                environment=Distributors.KEYS,
+                tier=settings.tier,
+                listing=own_listing() if bundle is not None else None,
             ),
             "tier": settings.tier,
             "allowed_roots": [str(r) for r in settings.allowed_roots],

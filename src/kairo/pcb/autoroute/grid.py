@@ -23,6 +23,7 @@ from kairo.pcb.geometry import (
     segment_polygon,
     segment_segment,
 )
+from kairo.pcb.maker import HOLE_GAP, MIN_TRACK
 from kairo.pcb.specctra import NetClass, between
 
 if TYPE_CHECKING:
@@ -105,6 +106,8 @@ class Settings:
             other nets' connections its path crosses, then route those
             again round it with every route a wall; undone unless every
             lifted connection is made again.
+        smooth: Redraw each finished run with the fewest and gentlest
+            corners its clearances allow (1), or not (0) (`smooth`).
         granular: Rip up only a net's contested connections (1), keeping
             the rest of its tree, or the whole net (0), as PathFinder does.
     """
@@ -120,12 +123,13 @@ class Settings:
     edge_band: float = 1.5
     tidy: float = 1.0
     slack: float = 0.02
-    min_track: float = 0.15
-    hole_gap: float = 0.2
+    min_track: float = MIN_TRACK
+    hole_gap: float = HOLE_GAP
     wrong_way: float = 1.5
     complete: float = 1.0
     granular: float = 1.0
     rescue: float = 1.0
+    smooth: float = 1.0
 
 
 @dataclass(slots=True)
@@ -280,7 +284,13 @@ class _Scratch:
 
 @dataclass(frozen=True, slots=True)
 class _Shape:
-    """Copper of one net: a box, or a capsule (a track) or a disc (a via)."""
+    """Copper of one net: a box, or a capsule (a track) or a disc (a via).
+
+    A round pad carries both: its box, for what a pad is given (an anchor
+    at its centre, a way out), and its disc (``start`` and ``end`` at its
+    centre, its ``radius``), which every distance measures, so a via
+    between four balls is held to the balls' copper, not their corners.
+    """
 
     net: str
     layer: str  # a layer's name, or "*" for every layer
@@ -314,12 +324,12 @@ def _distance(a: _Shape, b: _Shape) -> float:
     ``a`` is a track or a via; ``b`` any shape.
     """
     assert a.start is not None and a.end is not None
+    if b.start is not None and b.end is not None:
+        return segment_segment(a.start, a.end, b.start, b.end) - a.radius - b.radius
     if b.box is not None:
         return segment_box(a.start, a.end, b.box) - a.radius
-    if b.polygon is not None:
-        return segment_polygon(a.start, a.end, b.polygon) - a.radius
-    assert b.start is not None and b.end is not None
-    return segment_segment(a.start, a.end, b.start, b.end) - a.radius - b.radius
+    assert b.polygon is not None
+    return segment_polygon(a.start, a.end, b.polygon) - a.radius
 
 
 def _cells(grid: Grid, shape: _Shape, grow: float) -> list[tuple[int, int]]:
@@ -334,6 +344,8 @@ def _cells(grid: Grid, shape: _Shape, grow: float) -> list[tuple[int, int]]:
     if shape.polygon is not None:
         return _polygon_cells(grid, shape.polygon, grow)
     p = grid.pitch
+    # A round pad's disc, not its box, is its copper.
+    square = shape.box is not None and shape.start is None
     if shape.box is not None:
         left, top, right, bottom = shape.box
         box = (left - grow, top - grow, right + grow, bottom + grow)
@@ -355,7 +367,8 @@ def _cells(grid: Grid, shape: _Shape, grow: float) -> list[tuple[int, int]]:
         y = grid.top + j * p
         for i in range(i0, i1 + 1):
             x = grid.left + i * p
-            if shape.box is not None:
+            if square:
+                assert shape.box is not None
                 left, top, right, bottom = shape.box
                 dx = max(left - x, 0.0, x - right)
                 dy = max(top - y, 0.0, y - bottom)
@@ -512,11 +525,28 @@ class _Near:
         """Index the shapes by the buckets their bounds touch."""
         self.shapes = list(shapes)
         self.buckets: dict[tuple[int, int], list[int]] = {}
-        for k, shape in enumerate(self.shapes):
-            left, top, right, bottom = _bounds(shape)
-            for bx in range(math.floor(left), math.floor(right) + 1):
-                for by in range(math.floor(top), math.floor(bottom) + 1):
-                    self.buckets.setdefault((bx, by), []).append(k)
+        for k in range(len(self.shapes)):
+            self._index(k)
+
+    def _index(self, k: int) -> None:
+        for bucket in self._touched(k):
+            self.buckets.setdefault(bucket, []).append(k)
+
+    def _touched(self, k: int) -> Iterator[tuple[int, int]]:
+        left, top, right, bottom = _bounds(self.shapes[k])
+        for bx in range(math.floor(left), math.floor(right) + 1):
+            for by in range(math.floor(top), math.floor(bottom) + 1):
+                yield bx, by
+
+    def add(self, shape: _Shape) -> None:
+        """Index one more shape."""
+        self.shapes.append(shape)
+        self._index(len(self.shapes) - 1)
+
+    def drop(self, k: int) -> None:
+        """Leave a shape out from now on; the others keep their numbers."""
+        for bucket in self._touched(k):
+            self.buckets[bucket].remove(k)
 
     def around(self, bounds: Rect, reach: float) -> list[int]:
         """The shapes whose buckets lie within ``reach`` of a box, once each."""
@@ -676,7 +706,7 @@ def _grazes_all(
                 net_id.get(s.net, -1),
                 class_of.get(s.net, -1),
                 -1 if s.layer == "*" else layer_of.get(s.layer, -2),
-                s.box,
+                s.box if s.start is None else None,
                 (s.start, s.end, s.radius)
                 if s.start is not None and s.end is not None
                 else None,

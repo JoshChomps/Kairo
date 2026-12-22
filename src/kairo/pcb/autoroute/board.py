@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 from array import array
+from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -43,10 +44,11 @@ from kairo.pcb.autoroute.grid import (
 )
 from kairo.pcb.autoroute.negotiate import _negotiate
 from kairo.pcb.autoroute.search import _rejoin
+from kairo.pcb.autoroute.smooth import smooth, track_shape
 from kairo.pcb.board_writer import PlacedPart, Stackup, Track, Via, Zone
-from kairo.pcb.layout import Router
-from kairo.pcb.place import placed_pads, read_outline
+from kairo.pcb.place import placed_pads, read_outline, round_pads
 from kairo.pcb.specctra import NetClass, between, keepout_polygons, net_gaps
+from kairo.pcb.stages import Router, plane_layers
 
 
 def kairo_router(
@@ -148,9 +150,7 @@ def case_for(
     Returns:
         The case.
     """
-    planes = {
-        z.layer for z in zones if len({y.net for y in zones if y.layer == z.layer}) == 1
-    }
+    planes = set(plane_layers(zones))
     layers = tuple(name for name in stackup.copper if name not in planes)
     shapes = _pads(parts, index)
     # A footprint's keep-out (a radio module's antenna area) is in
@@ -172,14 +172,65 @@ def case_for(
             for z in zones
             if z.layer not in planes
         ]
+    # Before any pour is filled, a net already dropped to its own plane at
+    # every pad is done: the plane joins it. Later (``join``) the plane may
+    # have filled in pieces, which this case cannot see, so it is routed.
+    done = (
+        _on_their_planes(shapes, zones, planes) if stage == "all" else frozenset[str]()
+    )
     return RouteCase(
         tuple(shapes),
         tuple(outline),
         layers,
         tuple(classes),
-        frozenset(),
+        done,
         _via_of(fixed),
     )
+
+
+def _on_their_planes(
+    shapes: Sequence[_Shape], zones: Sequence[Zone], planes: Collection[str]
+) -> frozenset[str]:
+    """The nets whose every piece of copper reaches a whole layer of their own.
+
+    A piece reaches its plane through a through pin or a via (copper on
+    every layer), or by lying on the plane's layer. A designer leaves such
+    a net to the plane: a track as well only takes room the signals need.
+
+    Args:
+        shapes: All copper on the board.
+        zones: The pours.
+        planes: The layers given wholly to one net.
+
+    Returns:
+        The nets with nothing left to route.
+    """
+    layers_of: dict[str, set[str]] = defaultdict(set)
+    for zone in zones:
+        if zone.layer in planes:
+            layers_of[zone.net].add(zone.layer)
+    done: set[str] = set()
+    for net, own in layers_of.items():
+        mine = [s for s in shapes if s.net == net]
+        near = _Near(mine)
+        parent = list(range(len(mine)))
+        for k, shape in enumerate(mine):
+            for j in near.around(_bounds(shape), 0.0):
+                if j > k and _shapes_touch(shape, mine[j]):
+                    parent[_root(parent, j)] = _root(parent, k)
+        roots = [_root(parent, k) for k in range(len(mine))]
+        reach = {r for r, s in zip(roots, mine, strict=True) if s.layer in {"*", *own}}
+        if mine and all(r in reach for r in roots):
+            done.add(net)
+    return frozenset(done)
+
+
+def _root(parent: list[int], k: int) -> int:
+    """The root of ``k``'s set in a union-find forest, halving the path."""
+    while parent[k] != k:
+        parent[k] = parent[parent[k]]
+        k = parent[k]
+    return k
 
 
 def focus(
@@ -372,6 +423,12 @@ def audit(
             or bottom > max(ys) - edge + 1e-6
         ):
             found["edge"] += 1
+            # Named like any other fault, so the router's last check drops
+            # the run rather than returning copper over the edge.
+            if pairs is not None:
+                pairs.append((k - new, -1))
+            if examples is not None and len(examples.setdefault("edge", [])) < 5:
+                examples["edge"].append(f"{_name(shape)} {net} on {layer}")
         reach = widest
         for m in index.around(boxes[k], reach):
             other_net, other_layer, other = items[m]
@@ -387,6 +444,8 @@ def audit(
             if other.polygon is not None and not other_net:
                 if apart <= 0:
                     found["keepout"] += 1
+                    if pairs is not None:
+                        pairs.append((k - new, -1))
                 continue
             need = gap(net, other_net)
             kind = (
@@ -425,11 +484,16 @@ def audit(
                 if examples is not None and len(examples.setdefault("holes", [])) < 5:
                     examples["holes"].append(f"via at {(x, y)} | via at {(ox, oy)}")
         probe = _Shape("", "*", start=(x, y), end=(x, y), radius=drill)
+        # Only pads whose box comes within reach are measured; the reach is
+        # taken from both sides of the box, since a mounting or bolt pad can
+        # be far wider than the hole beside it.
+        reach = drill + hole_gap + 1.0
         for s in case.shapes:
             if (
                 s.layer == "*"
                 and s.box is not None
-                and abs(s.box[0] - x) < 5
+                and s.box[0] - reach < x < s.box[2] + reach
+                and s.box[1] - reach < y < s.box[3] + reach
                 and _distance(probe, s) < hole_gap - 1e-3
             ):
                 found["holes"] += 1
@@ -674,6 +738,10 @@ def route_board(
         tracks, report["necked"] = _legalize(
             tracks, vias, shapes, gap, tune.slack, tune.min_track
         )
+    # A net that follows tracks, or keeps room beside it for one that will,
+    # is where it is for that; every other run is drawn as simply as it fits.
+    if tune.smooth and steer is None:
+        tracks = _smoothed(case, tracks, vias, gap, tune)
     report["legalize_s"] = round(time.perf_counter() - clock, 2)
     # Counted from the copper, not from the runs: a net is joined when its
     # pieces and runs make one piece, however many runs that took.
@@ -701,6 +769,44 @@ def route_board(
     return tracks, vias
 
 
+def _smoothed(
+    case: RouteCase,
+    tracks: list[Track],
+    vias: list[Via],
+    gap: Callable[[str, str], float],
+    tune: Settings,
+) -> list[Track]:
+    """The tracks redrawn (`smooth`), a net the audit then faults left as it was."""
+    xs = [x for x, _ in case.outline]
+    ys = [y for _, y in case.outline]
+    inside = (
+        min(xs) + tune.edge,
+        min(ys) + tune.edge,
+        max(xs) - tune.edge,
+        max(ys) - tune.edge,
+    )
+    kept: set[str] = set()
+    # Each round puts back at least one net, or ends.
+    while True:
+        drawn = [t for t in tracks if t.net in kept]
+        drawn += smooth(
+            [t for t in tracks if t.net not in kept],
+            vias,
+            [*case.shapes, *(track_shape(t) for t in drawn)],
+            gap,
+            tune.slack,
+            inside,
+        )
+        pairs: list[tuple[int, int]] = []
+        audit(case, drawn, vias, edge=tune.edge, hole_gap=tune.hole_gap, pairs=pairs)
+        nets = {
+            drawn[k].net for pair in pairs for k in pair if 0 <= k < len(drawn)
+        } - kept
+        if not nets:
+            return drawn
+        kept |= nets
+
+
 # -- building the grid ------------------------------------------------------
 
 
@@ -708,15 +814,28 @@ def _pads(parts: Sequence[PlacedPart], index: LibraryIndex) -> list[_Shape]:
     shapes: list[_Shape] = []
     for part in parts:
         outline = read_outline(index, part.footprint)
+        discs = round_pads(outline)
         for number, box, layer in placed_pads(outline, part.x, part.y, part.rotation):
             shapes.append(
-                _Shape(
+                pad_shape(
                     part.pads.get(number, ""),
                     "*" if layer == "all" else layer,
-                    box=box,
+                    box,
+                    round_=number in discs,
                 )
             )
     return shapes
+
+
+def pad_shape(
+    net: str, layer: str, box: tuple[float, float, float, float], *, round_: bool
+) -> _Shape:
+    """A pad's copper: its box, and for a round pad its disc as well (`_Shape`)."""
+    if not round_:
+        return _Shape(net, layer, box=box)
+    centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+    radius = min(box[2] - box[0], box[3] - box[1]) / 2
+    return _Shape(net, layer, box=box, start=centre, end=centre, radius=radius)
 
 
 def _via_of(fixed: Sequence[Via]) -> tuple[float, float]:

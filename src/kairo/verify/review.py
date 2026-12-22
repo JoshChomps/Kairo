@@ -5,9 +5,11 @@ electrical type, each part's symbol, and the roles the design gives its
 nets. So they read a design Kairo built and a schematic a person drew
 alike, and say nothing about how either is drawn.
 
-A remark is one of two kinds, and neither blocks a write:
+A remark is one of two kinds:
 
-- a **fault** is something that does not work as drawn, whoever drew it:
+- a **fault** is something that does not work as drawn, whoever drew it,
+  and stops Kairo writing a design unless the design accepts it by name
+  with its reason (``policy.accepted_faults``):
   an input on a net with nothing else, a rail that feeds chips with no
   capacitor on it and no part that could be one, two UART transmit
   outputs wired together or two receive inputs with nothing sending;
@@ -85,7 +87,7 @@ import re
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from kairo.library.grounding import Grounded, GroundedPin
 from kairo.library.kinds import (
@@ -98,6 +100,8 @@ from kairo.library.kinds import (
     passive_kind,
 )
 from kairo.units import QuantityError, parse_quantity
+from kairo.verify.remark import Remark
+from kairo.verify.slips import find_slips
 
 I2C = "NXP UM10204, I2C-bus specification, section 3.1.1"
 FLOATING = "TI SCBA004, Implications of Slow or Floating CMOS Inputs"
@@ -178,34 +182,6 @@ _BYPASS_OHMS = 1000.0
 _SENSE_OHMS = 0.1
 #: Symbols whose pins are all one conductor: fuses, ferrites, shunts.
 _CONDUCTORS = ("Device:Fuse", "Device:Polyfuse", "Device:Ferrite", "Device:R_Shunt")
-
-
-@dataclass(frozen=True, slots=True)
-class Remark:
-    """One thing the review has to say.
-
-    Attributes:
-        kind: ``fault`` or ``suggestion``.
-        code: A stable code such as ``R_INPUT_FLOATING``.
-        where: The part, pin or net.
-        message: What was found, and for a suggestion what Kairo would do.
-        source: What the rule rests on.
-    """
-
-    kind: Literal["fault", "suggestion"]
-    code: str
-    where: str
-    message: str
-    source: str
-
-    def as_dict(self) -> dict[str, Any]:
-        """The remark as plain data."""
-        return {
-            "code": self.code,
-            "where": self.where,
-            "message": self.message,
-            "source": self.source,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -913,6 +889,9 @@ def review_design(grounded: Grounded) -> Review:
                 )
             )
     suggestions += _hv_spacing_check(grounded)
+    slips = find_slips(grounded)
+    faults += [slip for slip in slips if slip.kind == "fault"]
+    suggestions += [slip for slip in slips if slip.kind == "suggestion"]
     # The prototype rules wait for the roles too, on a prototype.
     skipped = _NEED_ROLES + 3 * design.policy.prototype
     return Review((*faults, *suggestions), 0 if supplies else skipped)

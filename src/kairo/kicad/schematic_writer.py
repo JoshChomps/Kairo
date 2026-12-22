@@ -1,18 +1,20 @@
 """Write a grounded design as a KiCad schematic.
 
-Two styles are drawn from one design. In the ``labels`` style, the one
-every check is built on, pins are joined by name, not by drawn wires:
+Two styles are drawn from one design. In the ``labels`` style, which a
+build falls back on, pins are joined by name, not by drawn wires:
 every connected pin gets a short wire stub ending in a label or a power
 symbol, so connectivity never depends on routing wires around parts. A
 net with a power or ground role uses the library's power symbol of that
 exact name when there is one (``GND``, ``+3V3``), and otherwise a global
 label; a signal net uses local labels.
 
-The ``wired`` style is for a person to read. Supplies and grounds keep
-their power symbols, as drawn schematics do, and each other net's pins in
-one block are joined by wires (`kairo.kicad.routing`), with one label per
-block naming the net. A net that runs between blocks is joined by those
-labels; a group the router cannot join keeps a label on every pin. Its
+The ``wired`` style is for a person to read, and is what a build writes.
+Supplies and grounds keep their power symbols, as drawn schematics do, and
+each other net's pins are joined by wires (`kairo.kicad.routing`) and named
+once, across blocks too where they lie near enough. Pins farther apart are
+joined by the net's name, once in each block; a group the router cannot
+join keeps a label on every pin. Blocks are slid up or down so the nets
+between them run level, and a connector faces what it joins. Its
 parts are placed for wiring (`kairo.kicad.arrange`): each block's parts
 close to what they connect to, turned so the pins that meet face each
 other, and each block drawn in a frame under its name. KiCad's netlist of
@@ -64,6 +66,7 @@ from kairo.kicad.field_placement import (
     Prefer,
     label_box,
     pin_text_boxes,
+    pin_text_faces,
     place_fields,
 )
 from kairo.kicad.geometry import (
@@ -89,6 +92,7 @@ from kairo.kicad.sexpr import Atom, SList, parse, to_text
 from kairo.library.embed import embedded_symbol
 from kairo.library.grounding import Grounded, GroundedPin
 from kairo.library.index import LibraryIndex
+from kairo.library.kinds import is_terminal
 from kairo.library.reader import Pin
 from kairo.library.resolve import PinError, resolve_pin
 from kairo.spice.kicad_fields import sim_fields
@@ -114,6 +118,11 @@ _FLAG_STUB = 4 * GRID
 _PITCH = 2.54 + 0.01
 #: How much longer the stub of a power symbol is when its pin is hemmed in.
 _CROWDED_STUB = 6 * GRID
+#: How much longer an upright label's stub is beside a power symbol: the
+#: symbol's own height and its name's, in whole grid steps.
+_PAST_SYMBOL = 4 * GRID
+#: The room a power flag's name takes along its line, in whole grid steps.
+_FLAG_NAME = 8 * GRID
 _MARGIN = 20 * GRID
 _COLUMN_GAP = 8 * GRID
 _ROW_GAP = 6 * GRID
@@ -140,6 +149,13 @@ _JOIN_SPAN = 150.0
 #: within this of each other, width plus height, in mm (A206): about the
 #: gap two neighbouring blocks leave between pins that face each other.
 _BRIDGE = 100.0
+#: A net between two blocks this many grid steps off level is as good as any
+#: further off: it takes two bends either way.
+_LEVEL_REACH = 12
+#: How often the wires are laid again to leave a part's name its room.
+_REWIRES = 2
+#: What a frame's line is called where wires are routed: no net's name.
+_FRAME_LINE = "\0frame"
 #: Room between a block's frame and its parts, in mm.
 _FRAME_PAD = 2 * GRID
 #: Height of the band at a frame's top that holds the block's name, in mm.
@@ -148,6 +164,8 @@ _TITLE = 4 * GRID
 _TITLE_SIZE = 2.54
 #: Parts with at most this many pins may be turned to suit their wires.
 _TURNABLE_PINS = 3
+#: A part as its library draws it, at the origin.
+_UPRIGHT = Placement(0.0, 0.0)
 #: The drawing styles: joined by labels, or by wires for a person to read.
 Style = Literal["labels", "wired"]
 #: Sheet sizes KiCad offers, smallest first, as width and height in mm.
@@ -272,6 +290,12 @@ def write_schematic(
             (pin.ref, pin.pin.number): endings[(pin.ref, pin.pin.number)]
             for pin in grounded.pins
         }
+    if sheet:
+        endings = {
+            key: dataclasses.replace(ending, port=ending.net in sheet.ports)
+            for key, ending in endings.items()
+        }
+        endings = _past_labels(grounded, endings)
     project = sheet.project if sheet else design.design
     path = sheet.path if sheet else ids.root
     ports: Mapping[str, str] = sheet.ports if sheet else {}
@@ -297,46 +321,63 @@ def write_schematic(
     if any(e.flag for e in endings.values()):
         libraries.embedded(POWER_FLAG)
 
-    # Place the parts, then the text; if a text has no clear spot, spread
-    # the parts and try again before giving up on it.
+    # Place the parts, then the text. If a text has no clear spot, a wire may
+    # have taken the room beside its part: the wires are laid again round that
+    # room, and then the parts are spread, before giving up on the text.
     widen = _WIRED_SPREAD if style == "wired" else 1.0
-
-    def drawn(spread: float) -> _Geometry:
-        geometry = _geometry(grounded, libraries, endings, spread * widen, style)
-        return _wire(grounded, libraries, geometry) if style == "wired" else geometry
-
-    geometry = drawn(1.0)
-    layout, drawing = _place_text(grounded, libraries, geometry)
-    for spread in _SPREADS[1:]:
-        if not layout.unplaced:
-            break
+    tries = [1.0, *([1.0] * _REWIRES if style == "wired" else []), *_SPREADS[1:]]
+    arranged: dict[float, _Geometry] = {}
+    cleared: set[str] = set()
+    best: tuple[tuple[int, int], _Geometry, FieldLayout, Drawing] | None = None
+    for spread in tries:
         try:
-            wider = drawn(spread)
+            if spread not in arranged:
+                arranged[spread] = _geometry(
+                    grounded, libraries, endings, spread * widen, style
+                )
+            geometry = arranged[spread]
+            if style == "wired":
+                geometry = _wire(grounded, libraries, geometry, frozenset(cleared))
         except WriterError:
+            if best is None:
+                raise
             # Too wide for the largest sheet: the closer drawing stands,
             # with its unplaced texts reported.
             break
-        geometry = wider
         layout, drawing = _place_text(grounded, libraries, geometry)
+        # A part with no reference cannot be spoken of; one with no value can.
+        missing = [ref for ref, name in layout.unplaced if name == "Reference"]
+        rank = (len(missing), len(layout.unplaced))
+        if best is None or rank < best[0]:
+            best = (rank, geometry, layout, drawing)
+        if not layout.unplaced:
+            break
+        cleared |= {ref for ref, _ in layout.unplaced if ref in design.components}
+    assert best is not None
+    _, geometry, layout, drawing = best
     simulation, skipped = sim_fields(grounded, models)
-    findings = tuple(
-        Finding(
-            "L2",
-            "W_TEXT_NO_SPOT",
-            "warning",
-            f"the {name.lower()} of {owner} has no clear spot on the sheet and "
-            "is hidden, not drawn over something else",
-            Where(ref=owner if owner in design.components else None),
+    findings = (
+        tuple(
+            Finding(
+                "L2",
+                "W_TEXT_NO_SPOT",
+                "warning",
+                f"the {name.lower()} of {owner} has no clear spot on the sheet and "
+                "is hidden, not drawn over something else",
+                Where(ref=owner if owner in design.components else None),
+            )
+            for owner, name in layout.unplaced
         )
-        for owner, name in layout.unplaced
-    ) + tuple(
-        Finding(
-            "L2",
-            "W_NO_SIM_FIELDS",
-            "warning",
-            f"{line}; KiCad's simulator will not have this part's model",
+        + tuple(
+            Finding(
+                "L2",
+                "W_NO_SIM_FIELDS",
+                "warning",
+                f"{line}; KiCad's simulator will not have this part's model",
+            )
+            for line in skipped
         )
-        for line in skipped
+        + _unmeasured_fonts(grounded, libraries)
     )
 
     def fields_of(owner: str) -> dict[str, FieldSpot | None]:
@@ -395,7 +436,7 @@ def write_schematic(
             items.junctions.append(junction(point, ids.of(tag, f"junction{number}")))
     for named in geometry.wire_labels:
         uid = ids.of(f"{named.net}/{named.at}", "label")
-        if named.is_global:
+        if named.framed and named.net not in ports:
             items.global_labels.append(
                 global_label(named.net, named.at, named.step, uid)
             )
@@ -766,7 +807,7 @@ def _geometry(
                         ending.symbol,
                         path.points[-1],
                         f"#PWR{len(powers) + 1:02d}",
-                        ending.turn,
+                        _symbol_turn(ending, path.step),
                     )
                 )
             if ending.flag:
@@ -776,6 +817,7 @@ def _geometry(
                         POWER_FLAG,
                         path.points[1],
                         f"#FLG{len(flags) + 1:02d}",
+                        _flag_turn(grounded, placements[pin.ref], pin, path.step),
                     )
                 )
     if style == "labels":
@@ -843,7 +885,12 @@ def _shared_labels(stubs: list[_Stub]) -> list[_Stub]:
     return out
 
 
-def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geometry:
+def _wire(
+    grounded: Grounded,
+    libraries: Libraries,
+    geometry: _Geometry,
+    roomy: frozenset[str] = frozenset(),
+) -> _Geometry:
     """Join each signal net's pins within a block by wires.
 
     Every pin keeps the stub a labelled drawing would give it until its
@@ -852,6 +899,9 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     nothing in the way of their ends. A joined group loses its stubs and
     is named by one label on its own wire (`_label_on`), so the net has
     its name on the sheet and in KiCad's netlist.
+
+    Wires keep out of the room for the reference and value of each part in
+    ``roomy``.
     """
     design = grounded.design
     block_of = {ref: name for name, refs in design.blocks.items() for ref in refs}
@@ -860,7 +910,13 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     for ref, part in design.components.items():
         symbol = libraries.embedded(part.lib_id)
         placement = geometry.placements[ref]
-        board.block(placed_box(placement, symbol_box(symbol, part.unit)))
+        body = placed_box(placement, symbol_box(symbol, part.unit))
+        board.block(body)
+        if ref in roomy:
+            texts = [text for _, text in _visible(symbol, ref, part.value)]
+            beside = _runs_upright(grounded, ref, placement)
+            room = _with_texts(body, body, texts, beside)
+            board.block(Box(room.left, room.top, room.right - GRID, room.bottom))
         for _, box in pin_text_boxes(symbol, placement, part.unit):
             board.block(box)
     step_of = {
@@ -875,7 +931,7 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
         # connector's stub covered the next pin's row, and its wire had no
         # way out.
         placed = placed_box(Placement(*power.at, power.turn), body)
-        board.block(placed)
+        board.block(_with_name(power, placed, stands_up=-body.top <= body.bottom))
         if power.key in outward_guards:
             step = step_of.get(power.key)
             if step == (-1, 0):
@@ -901,8 +957,11 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
         board.block(Box(x - _MARK, y - _MARK, x + _MARK, y + _MARK))
     for frame in geometry.frames:
         board.block(frame.title_box)
+        # A wire may go straight through a frame's line, as through another
+        # net's wire, but never along it or into its corner. So a net runs
+        # on into the block beside it instead of breaking into two names.
         for edge in _frame_edges(frame.box):
-            board.block(edge)
+            board.keep(_FRAME_LINE, [(edge.left, edge.top), (edge.right, edge.bottom)])
 
     # Every net that would end in labels is joined where it can be: a
     # supply with no power symbol of its name as much as a signal, since a
@@ -913,8 +972,8 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
         if stub.ending.symbol:
             continue
         signal.setdefault(stub.ending.net, []).append(stub)
-    # Labels drawn whatever the router does, a net's lone pin's and every
-    # global label, are kept clear of wires.
+    # Labels drawn whatever the router does, those of a net's lone pin,
+    # are kept clear of wires.
     for stub in geometry.stubs:
         if not stub.ending.symbol and len(signal.get(stub.ending.net, [])) < 2:
             board.block(
@@ -922,7 +981,7 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
                     stub.ending.net,
                     stub.path.points[-1],
                     stub.path.step,
-                    framed=stub.ending.is_global,
+                    framed=stub.ending.framed,
                 )
             )
     for stub in geometry.stubs:
@@ -942,20 +1001,16 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     # blocks, which then share the net through their labels.
     whole: list[list[_Stub]] = []
     split: list[list[_Stub]] = []
-    if len(geometry.frames) > 1:
-        for stubs in signal.values():
-            if len(stubs) >= 2:
-                split += by_block(stubs)
-    else:
-        for stubs in signal.values():
-            if len(stubs) >= 2:
-                if _span(stubs) <= _JOIN_SPAN:
-                    whole.append(stubs)
-                    continue
-                for group in _bridged(stubs, block_of):
-                    blocks = {block_of.get(s.tag.rsplit(".", 1)[0], "") for s in group}
-                    if len(group) >= 2:
-                        (split if len(blocks) == 1 else whole).append(group)
+    for stubs in signal.values():
+        if len(stubs) < 2:
+            continue
+        if _span(stubs) <= _JOIN_SPAN:
+            whole.append(stubs)
+            continue
+        for group in _bridged(stubs, block_of):
+            blocks = {block_of.get(s.tag.rsplit(".", 1)[0], "") for s in group}
+            if len(group) >= 2:
+                (split if len(blocks) == 1 else whole).append(group)
     attempts: list[tuple[list[_Stub], Route | None]] = []
     for stubs, route in _join(board, whole):
         parts = by_block(stubs) if route is None else []
@@ -986,10 +1041,11 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
                     stub.ending.net,
                     stub.path.points[-1],
                     stub.path.step,
-                    framed=stub.ending.is_global,
+                    framed=stub.ending.framed,
                 )
             )
     named: list[_WireLabel] = []
+    unnamed: set[str] = set()
     wires = {
         number: [_segment_box(s) for s in route.segments]
         for number, route in routes.items()
@@ -1006,14 +1062,19 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     ]
     for number in sorted(routes):
         stubs = members[number]
-        if stubs[0].ending.flag:
-            kept.append(stubs[0])
-            continue
+        flagged = stubs[0].ending.flag
         others = [box for n, boxes in wires.items() if n != number for box in boxes]
         foreign = [box for net, box in drawn if net != routes[number].net]
         found = _label_on(
-            routes[number], avoid, others, stubs[0].ending.is_global, foreign
+            routes[number], avoid, others, stubs[0].ending.framed, foreign
         )
+        if flagged:
+            kept.append(stubs[0])
+            if found is None:
+                continue
+            # The stub stays to carry its flag, but ends there: the name
+            # stands on the wire, as any other net's does.
+            unnamed.add(stubs[0].tag)
         if found is None:
             # The label goes on one pin's stub instead: the first whose
             # label clears everything, so a short route between two parts
@@ -1023,7 +1084,7 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
                     stub.ending.net,
                     stub.path.points[-1],
                     stub.path.step,
-                    framed=stub.ending.is_global,
+                    framed=stub.ending.framed,
                 )
 
             chosen = next(
@@ -1038,7 +1099,7 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
             avoid.append(box_of(chosen))
             continue
         named.append(found)
-        avoid.append(label_box(found.net, found.at, found.step, framed=found.is_global))
+        avoid.append(label_box(found.net, found.at, found.step, framed=found.framed))
     # Only the stubs of joined groups go, and of those only the ones no
     # label stayed on; every other stub is drawn as in a labelled sheet.
     keep = {stub.tag for stub in kept}
@@ -1051,7 +1112,17 @@ def _wire(grounded: Grounded, libraries: Libraries, geometry: _Geometry) -> _Geo
     return _Geometry(
         geometry.placements,
         geometry.paper,
-        tuple(stub for stub in geometry.stubs if stub.tag not in dropped),
+        tuple(
+            dataclasses.replace(
+                stub,
+                path=dataclasses.replace(stub.path, points=stub.path.points[:2]),
+                ending=dataclasses.replace(stub.ending, bridged=True),
+            )
+            if stub.tag in unnamed
+            else stub
+            for stub in geometry.stubs
+            if stub.tag not in dropped
+        ),
         geometry.powers,
         geometry.open_pins,
         tuple(routes[number] for number in sorted(routes)),
@@ -1133,7 +1204,7 @@ class _WireLabel:
     net: str
     at: tuple[float, float]
     step: tuple[int, int]
-    is_global: bool = False
+    framed: bool = False
 
 
 def _obstacles(
@@ -1178,14 +1249,19 @@ def _label_on(
     route: Route,
     avoid: list[Box],
     others: list[Box],
-    is_global: bool = False,
+    framed: bool = False,
     foreign: Sequence[Box] = (),
 ) -> _WireLabel | None:
     """A spot on a route's wires for its net's label, longest wire first.
 
     A spot whose text lies along its own wire and clears other nets' wires
-    is taken first; then one that only clears what it must.
+    is taken first; then one that only clears what it must. A framed label,
+    global or a sheet's port, is centred on its line, so along the wire
+    the wire would run through its name: it stands off the wire's side
+    instead, clear of every wire.
     """
+    if framed:
+        return _label_off(route, avoid, others, foreign)
     runs: list[tuple[float, bool, tuple[float, float], tuple[float, float]]] = []
     for a, b in route.segments:
         low, high = sorted((a, b))
@@ -1206,14 +1282,64 @@ def _label_on(
                     step = (0, -1)
                 if any(_on(at, wire) for wire in foreign):
                     continue
-                box = label_box(route.net, at, step, framed=is_global)
+                box = label_box(route.net, at, step)
                 if any(box.overlaps(other, TOUCH) for other in avoid):
                     continue
                 if strict:
                     inside = (box.right <= high[0]) if across else (box.top >= low[1])
                     if not inside or any(box.overlaps(o, TOUCH) for o in others):
                         continue
-                return _WireLabel(route.net, at, step, is_global)
+                return _WireLabel(route.net, at, step)
+    return None
+
+
+def _with_name(power: _Power, body: Box, *, stands_up: bool) -> Box:
+    """A power symbol's box with room for its name, for the router to leave.
+
+    Upright, the name goes past the symbol's tip, and only the symbol's own
+    width is kept: a name is wider, but keeping all of it would close the
+    next pin's way out. A flag laid on its side keeps its whole name, which
+    runs away from the wire it marks.
+    """
+    if power.turn in (0, 180):
+        if stands_up == (power.turn == 0):
+            return Box(body.left, body.top - _TEXT_HEIGHT, body.right, body.bottom)
+        return Box(body.left, body.top, body.right, body.bottom + _TEXT_HEIGHT)
+    if power.lib_id != POWER_FLAG:
+        return body
+    if body.right > power.at[0] + TOUCH:
+        return Box(body.left, body.top, body.right + _FLAG_NAME, body.bottom)
+    return Box(body.left - _FLAG_NAME, body.top, body.right, body.bottom)
+
+
+def _label_off(
+    route: Route, avoid: list[Box], others: list[Box], foreign: Sequence[Box]
+) -> _WireLabel | None:
+    """A spot for a global label standing off the side of one of a route's wires.
+
+    Off an upright wire its name reads level, so those are tried first,
+    each from its middle outward.
+    """
+    own = [_segment_box(segment) for segment in route.segments]
+    for upright in (True, False):
+        steps = ((1, 0), (-1, 0)) if upright else ((0, -1), (0, 1))
+        runs = [w for w in own if (w.left == w.right) == upright]
+        runs.sort(key=lambda w: -(w.width + w.height))
+        for run in runs:
+            count = round((run.width + run.height) / GRID)
+            for k in sorted(range(1, count), key=lambda k: abs(2 * k - count)):
+                at = (
+                    (run.left, round(run.top + k * GRID, 4))
+                    if upright
+                    else (round(run.left + k * GRID, 4), run.top)
+                )
+                if any(_on(at, wire) for wire in foreign):
+                    continue
+                for step in steps:
+                    box = label_box(route.net, at, step, framed=True)
+                    clear = [*avoid, *others, *foreign, *(w for w in own if w != run)]
+                    if not any(box.overlaps(other, TOUCH) for other in clear):
+                        return _WireLabel(route.net, at, step, True)
     return None
 
 
@@ -1251,7 +1377,9 @@ def _place_text(
         # stub.
         stands_up = -body.top <= body.bottom
         side: Prefer = "above" if stands_up else "below"
-        if power.turn:
+        if power.turn == 180:
+            side = "below" if stands_up else "above"
+        elif power.turn:
             tip, _ = direction(
                 Placement(0.0, 0.0, power.turn), 0, -1 if stands_up else 1
             )
@@ -1263,9 +1391,12 @@ def _place_text(
     for route in geometry.routes:
         wires += [_segment_box(segment) for segment in route.segments]
     for named in geometry.wire_labels:
-        box = label_box(named.net, named.at, named.step, framed=named.is_global)
-        labels.append(DrawnText(named.net, "label", named.net, box, False))
-    wires += [frame.title_box for frame in geometry.frames]
+        box = label_box(named.net, named.at, named.step, framed=named.framed)
+        labels.append(
+            DrawnText(named.net, "label", named.net, box, False, named.framed)
+        )
+    for frame in geometry.frames:
+        wires += [frame.title_box, *_frame_edges(frame.box)]
     for stub in geometry.stubs:
         for (x0, y0), (x1, y1) in zip(
             stub.path.points, stub.path.points[1:], strict=False
@@ -1276,10 +1407,17 @@ def _place_text(
                 stub.ending.net,
                 stub.path.points[-1],
                 stub.path.step,
-                framed=stub.ending.is_global,
+                framed=stub.ending.framed,
             )
             labels.append(
-                DrawnText(stub.ending.net, "label", stub.ending.net, box, False)
+                DrawnText(
+                    stub.ending.net,
+                    "label",
+                    stub.ending.net,
+                    box,
+                    False,
+                    stub.ending.framed,
+                )
             )
     # A no-connect cross sits on a pin's end and reaches past the body's
     # box, so text placed just outside the box could cover it.
@@ -1311,6 +1449,41 @@ def _place_text(
             )
     return layout, drawing_of(
         sheet, owners, list(design.components), wires, texts, pins
+    )
+
+
+def _unmeasured_fonts(grounded: Grounded, libraries: Libraries) -> tuple[Finding, ...]:
+    """A warning for each symbol whose pin text is in a font Kairo has not measured.
+
+    Kairo writes every field and label in KiCad's own font, so only a
+    library symbol's pin names and numbers can name another. Their boxes
+    are worked out with KiCad's font's widths all the same, so the room
+    kept around them is approximate.
+    """
+    faces: dict[tuple[str, int], set[str]] = {}
+    refs: dict[str, list[str]] = {}
+    named: dict[str, set[str]] = {}
+    for ref, part in grounded.design.components.items():
+        key = (part.lib_id, part.unit)
+        if key not in faces:
+            faces[key] = pin_text_faces(libraries.embedded(part.lib_id), part.unit)
+        if faces[key]:
+            refs.setdefault(part.lib_id, []).append(ref)
+            named.setdefault(part.lib_id, set()).update(faces[key])
+    return tuple(
+        Finding(
+            "L2",
+            "W_TEXT_FONT_UNMEASURED",
+            "warning",
+            f"the pin text of {', '.join(owners)} ({lib_id}) is set in "
+            f"{', '.join(repr(face) for face in sorted(named[lib_id]))}; Kairo "
+            "has measured only KiCad's own font, so the room kept for that "
+            "text is approximate and other text may touch it",
+            Where(ref=owners[0] if len(owners) == 1 else None),
+            "check the sheet in KiCad, or set the symbol's pin names and "
+            "numbers in KiCad's default font",
+        )
+        for lib_id, owners in refs.items()
     )
 
 
@@ -1350,10 +1523,17 @@ class _Ending:
         turn: The power symbol's rotation. A symbol upright would face a
             connected neighbour one pitch away (`_facing`), so it is
             turned to point along its stub instead.
-        bridged: Whether the stub runs on to a neighbouring pin's stub
-            and shares its label (`_shared_labels`).
+        bridged: Whether the stub has its name elsewhere: it runs on to a
+            neighbouring pin's stub and shares its label
+            (`_shared_labels`), or its net is named on a wire.
         stagger: How much longer the stub is, in mm, so its label starts
-            past the label of the pin one pitch before it (`_staggered`).
+            past the label of the pin one pitch before it (`_staggered`),
+            or its power symbol past those on either side (`_past_labels`).
+        stands_up: Whether the power symbol, upright, stands above its
+            pin as a supply does, rather than hanging below as a ground.
+        beside_symbol: Whether the stub ends in a label and a pin one
+            pitch away on the same side ends in a power symbol.
+        port: For a label, whether it is a sheet's port to its parent.
     """
 
     net: str
@@ -1364,6 +1544,14 @@ class _Ending:
     turn: Rotation = 0
     bridged: bool = False
     stagger: float = 0.0
+    stands_up: bool = False
+    beside_symbol: bool = False
+    port: bool = False
+
+    @property
+    def framed(self) -> bool:
+        """Whether the label has a shape, with its text centred on its line."""
+        return self.is_global or self.port
 
     @property
     def labelled(self) -> bool:
@@ -1444,8 +1632,44 @@ def _endings(
                 pin is flagged,
                 crowded,
                 turn,
+                stands_up=stands_up,
             )
-    return _staggered(grounded, endings)
+    for pin in grounded.pins:
+        ending = endings[(pin.ref, pin.pin.number)]
+        if not ending.symbol and any(
+            (found := endings.get((pin.ref, other.number))) is not None and found.symbol
+            for other in _neighbours(grounded, pin)
+        ):
+            endings[(pin.ref, pin.pin.number)] = dataclasses.replace(
+                ending, beside_symbol=True
+            )
+    return _past_labels(grounded, _staggered(grounded, endings))
+
+
+def _past_labels(
+    grounded: Grounded, endings: dict[tuple[str, str], _Ending]
+) -> dict[tuple[str, str], _Ending]:
+    """Take a hemmed-in power symbol out past the labels on either side.
+
+    Its longer stub (`_CROWDED_STUB`) clears a short name. Beside a long
+    one, or a framed one, the symbol would be drawn on the label's text.
+    """
+    out = dict(endings)
+    for pin in grounded.pins:
+        ending = endings[(pin.ref, pin.pin.number)]
+        if not ending.crowded:
+            continue
+        reach = 0.0
+        for other in _neighbours(grounded, pin):
+            beside = endings.get((pin.ref, other.number))
+            if beside is not None and not beside.symbol:
+                room = label_box(beside.net, (0, 0), (1, 0), framed=beside.framed)
+                reach = max(reach, beside.stagger + room.right)
+        # A power symbol is a grid step wide to either side of its stub.
+        extra = _snap_up(reach + GRID + TOUCH) - _CROWDED_STUB
+        if extra > 0:
+            out[(pin.ref, pin.pin.number)] = dataclasses.replace(ending, stagger=extra)
+    return out
 
 
 def _staggered(
@@ -1484,10 +1708,10 @@ def _staggered(
                 apart > _PITCH
                 or first.net == second.net
                 or first.stagger
-                or not (first.is_global or second.is_global)
+                or not (first.framed or second.framed)
             ):
                 continue
-            length = len(first.net) * _CHARACTER + (2 * GRID if first.is_global else 0)
+            length = len(first.net) * _CHARACTER + (2 * GRID if first.framed else 0)
             out[(after.ref, after.pin.number)] = dataclasses.replace(
                 second, stagger=_snap_up(length + GRID)
             )
@@ -1563,6 +1787,54 @@ def _turn_along(angle: float, stands_up: bool) -> Rotation:
     raise WriterError(f"no turn points a power symbol along a pin at {angle}")
 
 
+def _pointing(stands_up: bool, step: tuple[int, int]) -> Rotation:
+    """The rotation that points a power symbol the way a stub runs on the sheet."""
+    away = (0, -1) if stands_up else (0, 1)
+    for rotation in (0, 90, 180, 270):
+        dx, dy = direction(Placement(0.0, 0.0, rotation), *away)
+        if (round(dx), round(dy)) == step:
+            return rotation
+    raise WriterError(f"no turn points a power symbol along {step}")
+
+
+def _symbol_turn(ending: _Ending, step: tuple[int, int]) -> Rotation:
+    """How a pin's power symbol is turned, once its part is placed.
+
+    On a stub that runs up or down, the symbol always points along it: a
+    supply left upright on a stub that runs down would be drawn back over
+    its own wire. On a sideways stub it stands upright, unless it was
+    turned to clear a neighbouring pin (`_facing`).
+
+    Args:
+        ending: What the stub ends in.
+        step: The way the stub runs on the sheet.
+    """
+    if step[0] and not ending.turn:
+        return 0
+    return _pointing(ending.stands_up, step)
+
+
+def _flag_turn(
+    grounded: Grounded, placement: Placement, pin: GroundedPin, step: tuple[int, int]
+) -> Rotation:
+    """How a power flag is turned, so it stands off its wire and not on it.
+
+    A flag stands upright on a sideways wire. On one that runs up or down
+    it is laid to the right, or to the left when the nearest other pin of
+    its part on that side lies to the right.
+    """
+    if step[0]:
+        return 0
+    x, _ = to_sheet(placement, pin.pin.x, pin.pin.y)
+    beside = [
+        to_sheet(placement, other.pin.x, other.pin.y)[0] - x
+        for other in grounded.pins
+        if other.ref == pin.ref and other.pin.angle == pin.pin.angle
+    ]
+    nearest = min((gap for gap in beside if gap), key=abs, default=0.0)
+    return _pointing(True, (-1 if nearest > 0 else 1, 0))
+
+
 def _room(grounded: Grounded, pin: GroundedPin) -> float:
     """How far a pin is from the nearest other pin of its part, in mm."""
     part = grounded.design.components[pin.ref]
@@ -1587,6 +1859,10 @@ def _path(placement: Placement, grounded_pin: GroundedPin, ending: _Ending) -> _
         )
 
     reach = (_STUB + _CROWDED_STUB if ending.crowded else _STUB) + ending.stagger
+    if ending.beside_symbol and not step[0]:
+        # Upright text stands beside its line, over a power symbol on the
+        # next pin, so the label starts past the symbol and its name.
+        reach += _PAST_SYMBOL
     if ending.flag:
         return _Path((start, along(reach), along(reach + _FLAG_STUB)), step)
     return _Path((start, along(reach)), step)
@@ -1597,7 +1873,7 @@ def _outline(
     libraries: Libraries,
     endings: dict[tuple[str, str], _Ending],
     ref: str,
-    rotation: Rotation = 0,
+    placed: Placement = _UPRIGHT,
     wired: frozenset[str] = frozenset(),
     rounded: bool = False,
 ) -> Box:
@@ -1608,7 +1884,7 @@ def _outline(
     label's room is rounded up as `_letters` says.
     """
     part = grounded.design.components[ref]
-    origin = Placement(0.0, 0.0, rotation)
+    origin = placed
     boxes = [placed_box(origin, symbol_box(libraries.embedded(part.lib_id), part.unit))]
     for pin in grounded.pins:
         if pin.ref != ref:
@@ -1618,7 +1894,7 @@ def _outline(
         (x, y), (dx, dy) = path.points[-1], path.step
         if ending.symbol:
             body = placed_box(
-                Placement(x, y, ending.turn),
+                Placement(x, y, _symbol_turn(ending, path.step)),
                 symbol_box(libraries.embedded(ending.symbol)),
             )
             boxes.append(_grown(body, _TEXT_HEIGHT))
@@ -1627,7 +1903,7 @@ def _outline(
         else:
             # A global label has a frame around its text.
             length = _letters(ending.net, rounded) * _CHARACTER + (
-                2 * GRID if ending.is_global else 0
+                2 * GRID if ending.framed else 0
             )
             reach = (x + dx * length, y + dy * length)
             boxes.append(
@@ -1643,9 +1919,24 @@ def _outline(
             )
         if ending.flag:
             flag = placed_box(
-                Placement(*path.points[1]), symbol_box(libraries.embedded(POWER_FLAG))
+                Placement(
+                    *path.points[1], _flag_turn(grounded, origin, pin, path.step)
+                ),
+                symbol_box(libraries.embedded(POWER_FLAG)),
             )
             boxes.append(_grown(flag, _TEXT_HEIGHT))
+            if path.step[0] == 0:
+                # Laid on its side, the flag's name runs on past its tip.
+                away = _FLAG_NAME if flag.right > x + TOUCH else -_FLAG_NAME
+                tip = flag.right if away > 0 else flag.left
+                boxes.append(
+                    Box(
+                        min(tip, tip + away),
+                        flag.top,
+                        max(tip, tip + away),
+                        flag.bottom,
+                    )
+                )
         for px, py in path.points:
             boxes.append(Box(px, py, px, py))
     return Box(
@@ -1873,6 +2164,20 @@ def _arrange(
         )
         labelled.add((chosen.ref, chosen.pin.number))
 
+    # A net a block shares only with others leaves it on their side: the
+    # blocks are read, and packed, left to right.
+    toward: dict[tuple[str, str], tuple[int, int]] = {}
+    place_of = {name: n for n, (name, _) in enumerate(groups)}
+    for block, net in in_block:
+        away = [
+            place_of[other] - place_of[block]
+            for other, shared in in_block
+            if shared == net and other != block
+        ]
+        if away:
+            nearest = min(away, key=lambda n: (abs(n), -n))
+            toward[(block, net)] = (1, 0) if nearest > 0 else (-1, 0)
+
     def part_of(ref: str) -> str:
         return design.components[ref].lib_id
 
@@ -1886,14 +2191,12 @@ def _arrange(
             if len(in_block.get((block_of[ref], pin.net), ())) >= 2
             and (ref, pin.pin.number) not in labelled
         )
-        turns: tuple[Rotation, ...] = (
-            (0, 90, 180, 270) if _pin_count(grounded, ref) <= _TURNABLE_PINS else (0,)
-        )
         shapes: list[Shape] = []
-        for turn in turns:
-            placement = Placement(0.0, 0.0, turn)
+        for placement in _poses_of(grounded, ref):
             box = _with_texts(
-                _outline(grounded, libraries, endings, ref, turn, wired, rounded=True),
+                _outline(
+                    grounded, libraries, endings, ref, placement, wired, rounded=True
+                ),
                 placed_box(
                     placement,
                     symbol_box(
@@ -1906,6 +2209,7 @@ def _arrange(
                         libraries.embedded(part_of(ref)), ref, value_of(ref)
                     )
                 ],
+                _runs_upright(grounded, ref, placement),
             )
             pins: list[PinEnd] = []
             for pin in pins_by_ref.get(ref, []):
@@ -1915,6 +2219,8 @@ def _arrange(
                 if ending.symbol:
                     body = symbol_box(libraries.embedded(ending.symbol))
                     points = (0, -1) if -body.top <= body.bottom else (0, 1)
+                elif len(in_block[(block_of[ref], pin.net)]) == 1:
+                    points = toward.get((block_of[ref], pin.net))
                 pins.append(
                     PinEnd(
                         pin.net,
@@ -1929,7 +2235,7 @@ def _arrange(
                 math.ceil(box.right / GRID - 1e-6),
                 math.ceil(box.bottom / GRID - 1e-6),
             )
-            shapes.append(Shape(turn, room, tuple(pins)))
+            shapes.append(Shape(placement.rotation, room, tuple(pins)))
         return Piece(ref, tuple(shapes))
 
     # Blocks built alike are arranged alike (`structure`), so each such
@@ -1952,6 +2258,17 @@ def _arrange(
         for _, block in blocks
     ]
     paper, corners = _paper_for(sizes)
+    ends: list[dict[str, list[int]]] = []
+    for name, block in blocks:
+        rows: dict[str, list[int]] = {}
+        for ref, spot in block.spots.items():
+            pose = _poses_of(grounded, ref)[spot.shape]
+            for pin in pins_by_ref.get(ref, []):
+                if (name, pin.net) in toward:
+                    y = to_sheet(pose, pin.pin.x, pin.pin.y)[1]
+                    rows.setdefault(pin.net, []).append(spot.y + round(y / GRID))
+        ends.append(rows)
+    corners = _levelled(sizes, corners, ends, paper)
     placements: dict[str, Placement] = {}
     frames: list[_Frame] = []
     for (name, block), (x, y), (w, h) in zip(blocks, corners, sizes, strict=True):
@@ -1966,11 +2283,10 @@ def _arrange(
         origin_y = _snap_up(top + _FRAME_PAD + _TITLE)
         pieces = {ref: spot for ref, spot in block.spots.items()}
         for ref, spot in pieces.items():
-            turn = _turns_of(grounded, ref)[spot.shape]
-            placements[ref] = Placement(
-                round(origin_x + spot.x * GRID, 4),
-                round(origin_y + spot.y * GRID, 4),
-                turn,
+            placements[ref] = dataclasses.replace(
+                _poses_of(grounded, ref)[spot.shape],
+                x=round(origin_x + spot.x * GRID, 4),
+                y=round(origin_y + spot.y * GRID, 4),
             )
     return placements, paper, tuple(frames)
 
@@ -1985,19 +2301,27 @@ def _letters(text: str, rounded: bool) -> int:
     return -(-len(text) // 4) * 4 if rounded else len(text)
 
 
-def _with_texts(outline: Box, body: Box, texts: list[str]) -> Box:
+def _runs_upright(grounded: Grounded, ref: str, placement: Placement) -> bool:
+    """Whether every connected pin of a part leaves it up or down as placed."""
+    steps = [
+        pin_outward(placement, pin.pin.angle) for pin in grounded.pins if pin.ref == ref
+    ]
+    return bool(steps) and all(step[0] == 0 for step in steps)
+
+
+def _with_texts(outline: Box, body: Box, texts: list[str], beside: bool) -> Box:
     """A part's room with space beside its body for its reference and value.
 
     The text placer puts them beside the body, so a part packed close to
     its neighbours needs that space kept: to the right of a body taller
-    than it is wide, which is how a turned resistor or an upright
-    capacitor stands, and above and below one wider than tall, such as a
-    resistor laid along its wires or a chip.
+    than it is wide or whose wires leave up and down (``beside``), which is
+    how a turned resistor or an upright capacitor stands, and above and
+    below any other, such as a resistor laid along its wires or a chip.
     """
     if not texts:
         return outline
     longest = max(_letters(t, True) for t in texts) * _CHARACTER + GRID
-    if body.height > body.width:
+    if beside or body.height > body.width:
         return Box(
             outline.left,
             min(outline.top, body.top),
@@ -2037,11 +2361,81 @@ def _paper_for(
     )
 
 
-def _turns_of(grounded: Grounded, ref: str) -> tuple[Rotation, ...]:
-    """The turns `_arrange` offers a part, in its order."""
+def _levelled(
+    sizes: list[tuple[float, float]],
+    corners: list[tuple[float, float]],
+    ends: list[dict[str, list[int]]],
+    paper: str,
+) -> list[tuple[float, float]]:
+    """Slide the blocks of each band up or down so the nets between them run level.
+
+    Args:
+        sizes: Each block's width and height, in mm.
+        corners: Each block's top-left corner as packed.
+        ends: For each block, the rows of its pins on each net it shares
+            with another block, in grid steps from the block's own origin.
+        paper: The sheet they were packed on.
+
+    Returns:
+        The corners, a band left as packed where sliding it would put a
+        block on another or off the sheet.
+    """
+    width, height = next((w, h) for name, w, h in PAPERS if name == paper)
+    out = list(corners)
+    for top in sorted({y for _, y in corners}):
+        band = sorted(
+            (n for n, (_, y) in enumerate(corners) if y == top), key=corners.__getitem__
+        )
+        slid: dict[int, int] = {}
+        for n in band:
+            # How far down each net between this block and those before it
+            # would have to move it to run straight.
+            wants = [
+                min(
+                    (a + slid[m] - b for a in ends[m][net] for b in ends[n][net]),
+                    key=abs,
+                )
+                for m in slid
+                for net in ends[n].keys() & ends[m].keys()
+            ]
+            slid[n] = min(
+                sorted(wants, key=abs),
+                key=lambda d: sum(min(abs(d - w), _LEVEL_REACH) for w in wants),
+                default=0,
+            )
+        up = min(slid.values())
+        tried = list(out)
+        for n in band:
+            tried[n] = (out[n][0], round(out[n][1] + (slid[n] - up) * GRID, 4))
+        boxes = [
+            Box(x, y, x + w, y + h) for (x, y), (w, h) in zip(tried, sizes, strict=True)
+        ]
+        if all(
+            _fits(_MARGIN + box.right, _MARGIN + box.bottom, width, height)
+            for box in boxes
+        ) and not any(
+            _grown(a, _COLUMN_GAP / 2 - TOUCH).overlaps(
+                _grown(b, _COLUMN_GAP / 2 - TOUCH)
+            )
+            for a, b in itertools.combinations(boxes, 2)
+        ):
+            out = tried
+    return out
+
+
+def _poses_of(grounded: Grounded, ref: str) -> tuple[Placement, ...]:
+    """The ways `_arrange` may place a part, in its order.
+
+    A connector is never stood on end: its pins stay in a column, the first
+    on top, and it may be flipped to face what it joins.
+    """
+    part = grounded.design.components[ref]
+    if is_terminal(part.lib_id, part.params):
+        return (_UPRIGHT, Placement(0.0, 0.0, mirror="y"))
     if _pin_count(grounded, ref) <= _TURNABLE_PINS:
-        return (0, 90, 180, 270)
-    return (0,)
+        turns: tuple[Rotation, ...] = (0, 90, 180, 270)
+        return tuple(Placement(0.0, 0.0, turn) for turn in turns)
+    return (_UPRIGHT,)
 
 
 def _fits(right: float, lowest: float, width: float, height: float) -> bool:
@@ -2113,8 +2507,9 @@ def _columns_end(columns: list[list[_Item]], cursor_x: float, spread: float) -> 
 
 def _snap_up(value: float) -> float:
     """The first grid point at or after a length."""
-    steps = -(-round(value, 4) // GRID)
-    return round(steps * GRID, 4)
+    # Rounded once divided: 52.07 is 41 steps, but 52.07 / 1.27 comes out a
+    # hair above 41, and rounding that up would lose the grid point.
+    return round(math.ceil(round(value / GRID, 3)) * GRID, 4)
 
 
 def rectangle(box: Box, uid: str) -> SList:
@@ -2282,8 +2677,6 @@ def placed_symbol(
     field of that name, or is added after them, hidden at the symbol's
     position as KiCad's re-save puts its own.
     """
-    if placement.mirror:
-        raise WriterError("only unmirrored placement is written so far")
     given = {
         "Reference": reference,
         "Value": value,
@@ -2354,6 +2747,7 @@ def placed_symbol(
         "symbol",
         lst("lib_id", lib_id),
         lst("at", placement.x, placement.y, placement.rotation),
+        *([lst("mirror", sym(placement.mirror))] if placement.mirror else []),
         lst("unit", unit),
         lst("body_style", 1),
         lst("exclude_from_sim", _flag(symbol, "exclude_from_sim", "no")),

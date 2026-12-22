@@ -165,7 +165,33 @@ def parse_patch(operations: object) -> list[PatchOp]:
     try:
         return _OPS.validate_python(operations)
     except ValidationError as exc:
-        raise PatchError(str(exc)) from exc
+        raise PatchError(_said(exc)) from exc
+
+
+#: The commonest operation, for one written in another shape.
+_EXAMPLE = (
+    '{"op": "set_param", "ref": "U1", "name": "theta_ja", "value": "90degC/W"}, '
+    "one figure to an operation"
+)
+
+
+def _said(exc: ValidationError) -> str:
+    """What is wrong with a patch, a line for each operation, once each."""
+    said: dict[str, list[str]] = {}
+    for error in exc.errors()[:10]:
+        where = [str(p) for p in error["loc"]]
+        what = error["msg"]
+        if error["type"] in ("union_tag_not_found", "union_tag_invalid"):
+            what = (
+                "op must be one of add_net, add_component, connect, disconnect, "
+                f"set_param, set_rationale or remove, as {_EXAMPLE}"
+            )
+        elif len(where) > 2:
+            what = f"{'.'.join(where[1:])}: {what}"
+        said.setdefault(what, []).append(where[0] if where else "all")
+    return "; ".join(
+        f"operation {', '.join(where)}: {what}" for what, where in said.items()
+    )
 
 
 def apply_patch(design: Design, operations: list[PatchOp]) -> Design:

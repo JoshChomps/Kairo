@@ -41,6 +41,7 @@ from kairo.calc.capacitor import (
 )
 from kairo.defaults import (
     VOLTAGE_STRESS_SHARE,
+    ambient,
     collecting,
     net_spread,
     part_spread,
@@ -166,8 +167,9 @@ def evaluate_requirements(
     tree = build_tree(grounded)
     results: list[RequirementResult] = []
 
-    def judged(check: Callable[[], RequirementResult]) -> None:
+    def judged(check: Callable[[], RequirementResult], index: int, kind: str) -> None:
         """Run one check, and note which of Kairo's default margins it used."""
+        check = _held(check, index, kind)
         with collecting() as used:
             result = check()
         if used and result.status == "fail":
@@ -185,36 +187,121 @@ def evaluate_requirements(
 
     for index, requirement in enumerate(design.requirements):
         if isinstance(requirement, MaxJunctionTemp):
-            judged(lambda i=index, r=requirement: _junction(i, r, design, tree))
+            judged(
+                lambda i=index, r=requirement: _junction(i, r, design, tree),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, RailVoltage):
-            judged(lambda i=index, r=requirement: _rail(i, r, grounded, tree))
+            judged(
+                lambda i=index, r=requirement: _rail(i, r, grounded, tree),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, MaxComponentPower):
-            judged(lambda i=index, r=requirement: _power(i, r, grounded, tree))
+            judged(
+                lambda i=index, r=requirement: _power(i, r, grounded, tree),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, MinAttenuation):
-            judged(lambda i=index, r=requirement: _attenuation(i, r, grounded))
+            judged(
+                lambda i=index, r=requirement: _attenuation(i, r, grounded),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, MaxInductorCurrent):
             judged(
-                lambda i=index, r=requirement: _inductor_current(i, r, grounded, tree)
+                lambda i=index, r=requirement: _inductor_current(i, r, grounded, tree),
+                index,
+                requirement.type,
             )
         elif isinstance(requirement, MaxRipple):
-            judged(lambda i=index, r=requirement: _ripple(i, r, grounded, tree, store))
+            judged(
+                lambda i=index, r=requirement: _ripple(i, r, grounded, tree, store),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, MinHoldupTime):
-            judged(lambda i=index, r=requirement: _holdup(i, r, grounded, tree, store))
+            judged(
+                lambda i=index, r=requirement: _holdup(i, r, grounded, tree, store),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, MaxRailCurrent):
-            judged(lambda i=index, r=requirement: _rail_budget(i, r, grounded, tree))
+            judged(
+                lambda i=index, r=requirement: _rail_budget(i, r, grounded, tree),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, ProgrammedCurrent):
-            judged(lambda i=index, r=requirement: _programmed(i, r, grounded))
+            judged(
+                lambda i=index, r=requirement: _programmed(i, r, grounded),
+                index,
+                requirement.type,
+            )
         elif isinstance(requirement, Setting):
-            judged(lambda i=index, r=requirement: _setting(i, r))
+            judged(
+                lambda i=index, r=requirement: _setting(i, r),
+                index,
+                requirement.type,
+            )
         else:
             judged(
-                lambda i=index, r=requirement: _capacitance(i, r, grounded, tree, store)
+                lambda i=index, r=requirement: _capacitance(
+                    i, r, grounded, tree, store
+                ),
+                index,
+                requirement.type,
             )
+    asked = {r.net for r in design.requirements if isinstance(r, RailVoltage)}
+    hot_asked = {
+        r.component for r in design.requirements if isinstance(r, MaxJunctionTemp)
+    }
     for regulator in tree.regulators:
-        judged(lambda reg=regulator: _loading(reg, grounded, tree))
+        if regulator.output_net not in asked:
+            unable = _held(
+                lambda reg=regulator: (
+                    _unasked_headroom(reg, grounded, tree)
+                    or RequirementResult(-1, "regulator_headroom", "pass", "")
+                ),
+                -1,
+                "regulator_headroom",
+            )()
+            if unable.status == "fail":
+                results.append(unable)
+        mismatch = _output_mismatch(regulator, design, tree)
+        if mismatch is not None:
+            results.append(mismatch)
+        if regulator.ref not in hot_asked and _junction_known(regulator, design):
+            # Unasked, at the project's ambient or Kairo's default and the
+            # part's own limit: a regulator that cooks is wrong whatever
+            # was asked.
+            judged(
+                lambda reg=regulator: _junction(
+                    -1,
+                    MaxJunctionTemp(type="max_junction_temp", component=reg.ref),
+                    design,
+                    tree,
+                ),
+                -1,
+                "max_junction_temp",
+            )
+        judged(
+            lambda reg=regulator: _loading(reg, grounded, tree), -1, "regulator_load"
+        )
         if regulator.kind == "switching" and regulator.inductor is not None:
-            judged(lambda reg=regulator: _current_limit(reg, grounded, tree))
-        judged(lambda reg=regulator: _stability(reg, grounded, tree, store))
+            judged(
+                lambda reg=regulator: _current_limit(reg, grounded, tree),
+                -1,
+                "current_limit",
+            )
+        judged(
+            lambda reg=regulator: _stability(reg, grounded, tree, store),
+            -1,
+            "regulator_stability",
+        )
+    results.extend(_ambient_ratings(design))
     rated = [ref for ref, part in design.components.items() if part.pin_ratings]
     has_rwm = any(
         part.quantity("v_rwm") is not None for part in design.components.values()
@@ -250,6 +337,112 @@ def evaluate_requirements(
     if stressed is not None:
         results.append(_on_defaults(stressed, tuple(used)) if used else stressed)
     return tree, results
+
+
+def not_checked(design: Design, tree: PowerTree) -> list[str]:
+    """The checks Kairo could run on a design that nothing asked for.
+
+    A linear regulator turns its whole drop times its current into heat.
+    Kairo checks its junction unasked, at the project's ambient or its own
+    default, against the part's ``t_j_max``; it needs the part's
+    ``theta_ja`` and ``t_j_max`` for that, which it never fills in. Each
+    regulator it could not check is named, with what is missing, so a pass
+    does not read as covering it.
+    """
+    asked = {r.component for r in design.requirements if isinstance(r, MaxJunctionTemp)}
+    named: list[str] = []
+    for r in tree.regulators:
+        if r.kind != "linear" or r.ref in asked or _junction_known(r, design):
+            continue
+        part = design.components[r.ref]
+        missing = [p for p in ("theta_ja", "t_j_max") if part.quantity(p) is None]
+        need = (
+            f"give {' and '.join(missing)} from its datasheet"
+            if missing
+            else "state the ambient (policy.ambient)"
+        )
+        named.append(
+            f"{r.ref}'s junction temperature (linear, {r.input_net} to "
+            f"{r.output_net}): {need}"
+        )
+    return named
+
+
+def _junction_known(regulator: Regulator, design: Design) -> bool:
+    """Whether a linear regulator's junction can be checked unasked.
+
+    It needs the part's theta_JA and highest junction temperature, and an
+    ambient: the project's, or Kairo's default unless the project uses
+    stated figures only.
+    """
+    part = design.components[regulator.ref]
+    return (
+        regulator.kind == "linear"
+        and part.quantity("theta_ja") is not None
+        and part.quantity("t_j_max") is not None
+        and (design.policy.ambient is not None or design.policy.margins != "stated")
+    )
+
+
+def _ambient_ratings(design: Design) -> list[RequirementResult]:
+    """A failure for each part rated for less than the project's stated ambient.
+
+    A part is specified only up to its rated ambient (``t_a_max``), so a
+    board meant to work hotter needs a part of a higher grade. Kairo's own
+    default never asks more than the lowest rating (`kairo.defaults.ambient`),
+    so only a stated ambient is checked.
+    """
+    stated = design.policy.ambient
+    if stated is None:
+        return []
+    found: list[RequirementResult] = []
+    for ref, part in design.components.items():
+        rating = part.quantity("t_a_max")
+        if rating is not None and rating.value < stated.value:
+            found.append(
+                RequirementResult(
+                    -1,
+                    "ambient_rating",
+                    "fail",
+                    f"{ref} is rated to {rating.value:g} degC ambient; the board "
+                    f"works up to {stated.value:g} degC (policy.ambient)",
+                    (f"{ref}: rated below the board's ambient",),
+                    (f"Choose a part for {ref} rated to {stated.value:g} degC",),
+                    where=Where(ref=ref),
+                )
+            )
+    return found
+
+
+def _held(
+    check: Callable[[], RequirementResult], index: int, kind: str
+) -> Callable[[], RequirementResult]:
+    """A check that answers unverified where a formula's inputs fall outside it.
+
+    A formula refuses inputs outside the range it holds over (an LDO
+    drawing no current, a rail below zero) with a ValueError. Such inputs
+    come from the circuit as drawn, most often miswired, so the check is
+    neither passed nor allowed to stop every other check: it is
+    unverified, with the formula's own reason.
+    """
+
+    def run() -> RequirementResult:
+        try:
+            return check()
+        except ValueError as exc:
+            return RequirementResult(
+                index,
+                kind,
+                "unverified",
+                f"not worked out: {exc}",
+                (str(exc),),
+                (
+                    "Check the wiring of the parts this concerns: a formula was "
+                    "given inputs outside the range it holds over",
+                ),
+            )
+
+    return run
 
 
 def _rail_span(design: Design, rail: str, given: Given) -> tuple[float, float] | None:
@@ -1118,6 +1311,34 @@ def _junction(
             [f"Give {ref}'s theta_ja from its datasheet, with the page"],
             where,
         )
+    if requirement.ambient is not None:
+        at, at_source = requirement.ambient.value, "the requirement"
+    else:
+        found = ambient(design)
+        if found is None:
+            return _unverified(
+                index,
+                kind,
+                f"{ref}'s junction temperature needs an ambient",
+                [f"{ref}: the design states no ambient and uses stated figures only"],
+                ["State the ambient in the requirement or in policy.ambient"],
+                where,
+            )
+        at, at_source = found.value, found.source
+    if requirement.limit is not None:
+        limit = requirement.limit.value
+    else:
+        rating = part.quantity("t_j_max")
+        if rating is None:
+            return _unverified(
+                index,
+                kind,
+                f"{ref}'s junction temperature has no limit to meet",
+                [f"{ref}: no t_j_max"],
+                [f"Give {ref}'s t_j_max from its datasheet, with the page"],
+                where,
+            )
+        limit = rating.value
     quiescent = part.quantity("i_q")
     current = _load_current(design, tree, regulator.output_net)
     inputs = {
@@ -1133,12 +1354,7 @@ def _junction(
         ),
         "theta_ja": _given("theta_JA", theta.value, "degC/W", ref=ref),
         "t_ambient": _given(
-            "TA",
-            requirement.ambient.value,
-            "degC",
-            origin="the requirement",
-            tolerance=0.0,
-            source="the requirement",
+            "TA", at, "degC", origin=at_source, tolerance=0.0, source=at_source
         ),
     }
     if quiescent is not None:
@@ -1168,7 +1384,16 @@ def _junction(
             f"; theta_JA is the datasheet's typical value plus {margin.value:g}% by "
             "the project's thermal policy, not a limit"
         )
-    limit = requirement.limit.value
+    if inputs["i_out"].number <= 0:
+        net = regulator.output_net
+        return _unverified(
+            index,
+            kind,
+            f"{ref}'s junction temperature needs what {net} supplies",
+            [f"{net}: no load current is stated"],
+            [f"State what {net} supplies under loads: its net and current"],
+            where,
+        )
     result = calculate("ldo_junction_temperature", inputs)
     assert result.value is not None
     value = result.value.value
@@ -1190,7 +1415,7 @@ def _junction(
             index,
             kind,
             "fail",
-            f"{ref}'s junction is {shown} at {requirement.ambient.value:g} degC "
+            f"{ref}'s junction is {shown} at {at:g} degC "
             f"ambient; the limit is {limit:g} degC",
             results=(result,),
             where=where,
@@ -1270,12 +1495,19 @@ def _regulator_headroom_failure(
     out_low: float | None = None,
     out_high: float | None = None,
 ) -> RequirementResult | None:
-    """Fail immediately if a switching regulator cannot step the right way."""
+    """A regulator that cannot make its rail from its input, judged at once.
+
+    A switcher must step the right way. A linear regulator must have its
+    dropout to spare between its input at its lowest and its output at
+    its highest; where its dropout is not given, the headroom is not shown
+    and the rail is unverified, unless the input is no higher than the
+    output, which no dropout could save.
+    """
     regulator = tree.regulator(ref)
     if (
         regulator is None
         or regulator.output_net != net
-        or regulator.kind != "switching"
+        or regulator.kind not in ("switching", "linear")
     ):
         return None
     design = grounded.design
@@ -1317,6 +1549,153 @@ def _regulator_headroom_failure(
                 ),
                 where=where,
             )
+    elif regulator.kind == "linear":
+        return _dropout_failure(
+            index, kind, design, regulator, net, in_low, out_nom, out_high, where
+        )
+    return None
+
+
+def _output_mismatch(
+    regulator: Regulator, design: Design, tree: PowerTree
+) -> RequirementResult | None:
+    """A fixed regulator whose stated output cannot be its net's voltage.
+
+    The rail's voltage comes from the net, and every check of the rail
+    reads it there; a regulator stating another output (a 5 V part on a
+    net declared 3.3 V) makes a rail no check sees. The regulator's range
+    is its `v_out` over its `v_out_tolerance` (or Kairo's default); the
+    net's is its stated `min` and `max`, or its voltage over its own
+    tolerance, or the voltage alone. Only ranges that do not meet fail:
+    a failure, not a doubt, is reported unasked.
+    """
+    part = design.components[regulator.ref]
+    stated = part.quantity("v_out")
+    net = regulator.output_net
+    if stated is None or net not in tree.rails:
+        return None
+    spread = part_spread(design, part, "v_out_tolerance")
+    share = (spread.value if spread is not None else 0.0) / 100.0
+    v_out = stated.value
+    low, high = sorted((v_out * (1 - share), v_out * (1 + share)))
+    nominal = tree.rails[net].voltage
+    declared = design.nets[net]
+    if declared.min is not None and declared.max is not None:
+        net_low, net_high = declared.min.value, declared.max.value
+    else:
+        given = net_spread(design, net)
+        half = abs(nominal) * (given.value / 100.0) if given is not None else 0.0
+        net_low, net_high = nominal - half, nominal + half
+    if high < net_low - 1e-9 or low > net_high + 1e-9:
+        return RequirementResult(
+            -1,
+            "regulator_output",
+            "fail",
+            f"{regulator.ref} states an output of {v_out:g} V ({low:.4g} to "
+            f"{high:.4g} V) but its net {net} is {nominal:g} V ({net_low:.4g} to "
+            f"{net_high:.4g} V); every check of {net} reads the net's voltage",
+            (f"{regulator.ref}: v_out {v_out:g} V against {net} at {nominal:g} V",),
+            (
+                f"Choose the regulator that makes {net}'s voltage, or correct "
+                f"{net}'s voltage or {regulator.ref}'s v_out",
+            ),
+            where=Where(ref=regulator.ref),
+        )
+    return None
+
+
+def _unasked_headroom(
+    regulator: Regulator, grounded: Grounded, tree: PowerTree
+) -> RequirementResult | None:
+    """A regulator that cannot make its rail at all, asked about or not.
+
+    A buck fed from below its output, a boost from above it, a linear
+    regulator with less than its dropout to spare (`_regulator_headroom_failure`,
+    on the rails' stated voltages): such a rail is wrong whatever was
+    asked, most often from a regulator wired backwards. Only a failure is
+    returned, so a design that asks nothing about its rails gains no
+    unverified result from it.
+    """
+    design = grounded.design
+    net = regulator.output_net
+    if net not in tree.rails or regulator.input_net not in tree.rails:
+        return None
+    with stated_only():
+        out = _rail_voltage(design, tree, net)
+        span = _rail_span(design, net, out)
+    found = _regulator_headroom_failure(
+        -1,
+        "regulator_headroom",
+        grounded,
+        tree,
+        regulator.ref,
+        net,
+        out.number,
+        span[0] if span is not None else None,
+        span[1] if span is not None else None,
+    )
+    return found if found is not None and found.status == "fail" else None
+
+
+def _dropout_failure(
+    index: int,
+    kind: str,
+    design: Design,
+    regulator: Regulator,
+    net: str,
+    in_low: float,
+    out_nom: float,
+    out_high: float | None,
+    where: Where,
+) -> RequirementResult | None:
+    """A linear regulator's headroom: its input at its lowest less its dropout.
+
+    The output can be no higher than the input less the dropout (the
+    dropout voltage's definition, as in the LM317 datasheet SLVS044Z's
+    electrical characteristics), so the rail's highest must lie below it.
+    """
+    ref = regulator.ref
+    if out_nom <= 0:
+        # A negative regulator's headroom runs the other way; not judged here.
+        return None
+    target = out_high if out_high is not None else out_nom
+    dropout = design.components[ref].quantity("v_dropout")
+    if dropout is None:
+        if in_low <= target:
+            return RequirementResult(
+                index,
+                kind,
+                "fail",
+                f"{ref} is a linear regulator fed from {regulator.input_net} "
+                f"({in_low:.4g} V lowest), no higher than {net} ({target:.4g} V)",
+                to_resolve=(f"Feed {ref} from a rail above {target:.4g} V",),
+                where=where,
+            )
+        return RequirementResult(
+            index,
+            kind,
+            "unverified",
+            f"{ref}'s dropout is not given, so whether {regulator.input_net} "
+            f"({in_low:.4g} V lowest) leaves it room to make {net} "
+            f"({target:.4g} V) is not shown",
+            (f"{ref}: no dropout voltage (v_dropout)",),
+            (f"Give {ref}'s largest dropout voltage (v_dropout) from its datasheet",),
+            where=where,
+        )
+    if in_low - dropout.value < target:
+        return RequirementResult(
+            index,
+            kind,
+            "fail",
+            f"{ref} needs {dropout.value:.4g} V above {net} ({target:.4g} V "
+            f"highest) and {regulator.input_net} gives {in_low - target:.4g} V "
+            f"at its lowest ({in_low:.4g} V)",
+            to_resolve=(
+                f"Raise {regulator.input_net} above {target + dropout.value:.4g} V, "
+                f"or use a regulator with less dropout",
+            ),
+            where=where,
+        )
     return None
 
 
@@ -2876,117 +3255,17 @@ def _adjustable(
     output net to a net that one of the regulator's other pins is on, and
     one resistor from that net to ground.
     """
-    design = grounded.design
     net = requirement.net
     where = Where(ref=ref, net=net)
     kind = requirement.type
-    part = design.components[ref]
-    grounds = {name for name, item in design.nets.items() if item.role == "ground"}
-    joined: dict[str, list[str]] = {}
-    for pin in grounded.pins:
-        joined.setdefault(pin.ref, []).append(pin.net)
-    sense = {n for n in joined.get(ref, []) if n != net and n not in grounds}
-    resistors = {
-        r: nets
-        for r, nets in joined.items()
-        if (
-            passive_kind(design.components[r].lib_id, design.components[r].params)
-            or ("", "")
-        )[0]
-        == "R"
-        and len(nets) == 2
-    }
-    found: tuple[str, str] | None = None
-    for middle in sorted(sense):
-        upper = [r for r, nets in resistors.items() if set(nets) == {net, middle}]
-        lower = [
-            r
-            for r, nets in resistors.items()
-            if middle in nets
-            and (set(nets) - {middle}) <= grounds
-            and len(set(nets)) == 2
-        ]
-        if len(upper) == 1 and len(lower) == 1:
-            found = (upper[0], lower[0])
-            break
-    if found is None:
+    made = _adjustable_output(grounded, ref, net)
+    if made.result is None or made.divider is None:
         return _unverified(
-            index,
-            kind,
-            f"{ref} is adjustable and its feedback divider was not found",
-            [
-                f"{ref}: no single resistor from {net} to its adjust pin with a "
-                "single resistor from there to ground"
-            ],
-            [f"Connect {ref}'s divider, or state its output voltage (v_out)"],
-            where,
+            index, kind, made.headline, list(made.missing), list(made.resolve), where
         )
-    upper_ref, lower_ref = found
-    reference = part.quantity("v_ref")
-    assert reference is not None
-    spread = part_spread(design, part, "v_ref_tolerance")
-    adjust = part.quantity("i_adj")
-    missing: list[str] = []
-    resolve: list[str] = []
-    inputs: dict[str, Given] = {
-        "v_ref": _given(
-            "Vref",
-            reference.value,
-            "V",
-            ref=ref,
-            tolerance=spread.value if spread else None,
-            source=spread.source if spread else "missing",
-        )
-    }
-    for key, resistor in (("r1", upper_ref), ("r2", lower_ref)):
-        ohms = resistance(design, resistor)
-        item = design.components[resistor]
-        tolerance = part_spread(design, item, "tolerance")
-        if ohms is None:
-            return _unverified(
-                index,
-                kind,
-                f"{resistor}'s value is not a resistance",
-                [f"{resistor}: no resistance in its value field"],
-                [f"Give {resistor}'s value, for example 240"],
-                where,
-            )
-        inputs[key] = _given(
-            resistor,
-            ohms.value,
-            "ohm",
-            ref=resistor,
-            tolerance=tolerance.value if tolerance else None,
-            source=tolerance.source if tolerance else "missing",
-        )
-    if adjust is None:
-        missing.append(
-            f"{ref}: no adjust-pin current; its term Iadj * {lower_ref} is left "
-            "out, so the output is higher than worked out"
-        )
-        resolve.append(
-            f"Give {ref}'s largest adjust-pin current (i_adj) from its datasheet"
-        )
-        inputs["i_adj"] = _given(
-            "Iadj", 0.0, "A", ref=ref, tolerance=0.0, source="left out"
-        )
-    else:
-        # The datasheet gives a largest adjust-pin current and no smallest.
-        # The current flows out of the pin through the lower resistor, so
-        # it is taken to lie between zero and the stated value: half the
-        # value, give or take all of it.
-        inputs["i_adj"] = _given(
-            "Iadj",
-            adjust.value / 2.0,
-            "A",
-            ref=ref,
-            tolerance=100.0,
-            source=f"{part.source} (zero to the stated {adjust.value * 1e6:g} uA)",
-        )
-    result = calculate("adjustable_regulator_output", inputs)
-    more_missing, more_resolve = _from_result(result)
-    missing += more_missing
-    resolve += more_resolve
+    result = made.result
+    missing, resolve = list(made.missing), list(made.resolve)
+    upper_ref, lower_ref = made.divider
     allowed_low = requirement.nominal.value * (1 - requirement.tolerance.value / 100)
     allowed_high = requirement.nominal.value * (1 + requirement.tolerance.value / 100)
     band = f"allowed is {allowed_low:.4g} V to {allowed_high:.4g} V"
@@ -3065,6 +3344,117 @@ def _divider(grounded: Grounded, ref: str, net: str) -> tuple[str, str] | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Adjusted:
+    """An adjustable linear regulator's output, or why it is not known.
+
+    Attributes:
+        result: The calculation, if the divider was found and valued.
+        missing: What kept it from being established, a line each.
+        resolve: What to supply, a line each.
+        headline: Why there is no result, when there is none.
+        divider: The resistor from the output to the adjust pin, then the
+            one from there to ground.
+    """
+
+    result: CalcResult | None
+    missing: tuple[str, ...]
+    resolve: tuple[str, ...]
+    headline: str = ""
+    divider: tuple[str, str] | None = None
+
+
+def _adjustable_output(grounded: Grounded, ref: str, net: str) -> _Adjusted:
+    """An adjustable linear regulator's output from its reference and divider.
+
+    The reference stands between the output and the adjust pin, across
+    the upper resistor (``Vout = Vref (1 + R2/R1) + Iadj R2``, LM317
+    datasheet SLVS044Z equation 2): not a switcher's, whose reference
+    stands across the lower resistor (`_switcher_output`).
+    """
+    design = grounded.design
+    part = design.components[ref]
+    found = _divider(grounded, ref, net)
+    if found is None:
+        return _Adjusted(
+            None,
+            (
+                f"{ref}: no single resistor from {net} to its adjust pin with a "
+                "single resistor from there to ground",
+            ),
+            (f"Connect {ref}'s divider, or state its output voltage (v_out)",),
+            f"{ref} is adjustable and its feedback divider was not found",
+        )
+    upper_ref, lower_ref = found
+    reference = part.quantity("v_ref")
+    assert reference is not None
+    spread = part_spread(design, part, "v_ref_tolerance")
+    adjust = part.quantity("i_adj")
+    missing: list[str] = []
+    resolve: list[str] = []
+    inputs: dict[str, Given] = {
+        "v_ref": _given(
+            "Vref",
+            reference.value,
+            "V",
+            ref=ref,
+            tolerance=spread.value if spread else None,
+            source=spread.source if spread else "missing",
+        )
+    }
+    for key, resistor in (("r1", upper_ref), ("r2", lower_ref)):
+        ohms = resistance(design, resistor)
+        item = design.components[resistor]
+        tolerance = part_spread(design, item, "tolerance")
+        if ohms is None:
+            return _Adjusted(
+                None,
+                (f"{resistor}: no resistance in its value field",),
+                (f"Give {resistor}'s value, for example 240",),
+                f"{resistor}'s value is not a resistance",
+            )
+        inputs[key] = _given(
+            resistor,
+            ohms.value,
+            "ohm",
+            ref=resistor,
+            tolerance=tolerance.value if tolerance else None,
+            source=tolerance.source if tolerance else "missing",
+        )
+    if adjust is None:
+        missing.append(
+            f"{ref}: no adjust-pin current; its term Iadj * {lower_ref} is left "
+            "out, so the output is higher than worked out"
+        )
+        resolve.append(
+            f"Give {ref}'s largest adjust-pin current (i_adj) from its datasheet"
+        )
+        inputs["i_adj"] = _given(
+            "Iadj", 0.0, "A", ref=ref, tolerance=0.0, source="left out"
+        )
+    else:
+        # The datasheet gives a largest adjust-pin current and no smallest.
+        # The current flows out of the pin through the lower resistor, so
+        # it is taken to lie between zero and the stated value: half the
+        # value, give or take all of it.
+        inputs["i_adj"] = _given(
+            "Iadj",
+            adjust.value / 2.0,
+            "A",
+            ref=ref,
+            tolerance=100.0,
+            source=f"{part.source} (zero to the stated {adjust.value * 1e6:g} uA)",
+        )
+    result = calculate("adjustable_regulator_output", inputs)
+    more_missing, more_resolve = _from_result(result)
+    return _Adjusted(
+        result,
+        (*missing, *more_missing),
+        (*resolve, *more_resolve),
+        divider=(upper_ref, lower_ref),
+    )
+
+
 def _switcher_output(
     grounded: Grounded, ref: str, net: str
 ) -> tuple[CalcResult | None, list[str], list[str], str]:
@@ -3131,9 +3521,11 @@ def _made_voltage(
 ) -> tuple[Given, list[str], list[str]]:
     """The voltage a regulator makes, with how far it may be from nominal.
 
-    A stated output tolerance is used as it stands. Without one, a
-    switching regulator's range is worked out from its reference and
-    divider, and given as the wider of its two sides.
+    A stated output tolerance is used as it stands. Without one, an
+    adjustable regulator's range is worked out from its reference and
+    divider, a switcher's (`_switcher_output`) and a linear one's
+    (`_adjustable_output`) each by its own formula, and given as the
+    wider of its two sides.
     """
     design = grounded.design
     net = regulator.output_net
@@ -3141,7 +3533,11 @@ def _made_voltage(
     part = design.components[regulator.ref]
     if stated.tolerance is not None or part.quantity("v_ref") is None:
         return stated, [], []
-    result, missing, resolve, _ = _switcher_output(grounded, regulator.ref, net)
+    if part.params.get("regulator") == "switching":
+        result, missing, resolve, _ = _switcher_output(grounded, regulator.ref, net)
+    else:
+        made = _adjustable_output(grounded, regulator.ref, net)
+        result, missing, resolve = made.result, list(made.missing), list(made.resolve)
     if result is None or result.value is None or result.case is None or missing:
         return stated, missing, resolve
     middle = result.value.value

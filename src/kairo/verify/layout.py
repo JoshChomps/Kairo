@@ -4,7 +4,9 @@ The writer reports where it put every symbol, wire and text. These checks
 read that report, never the writer's intentions: two symbols may not
 overlap, everything must be on the sheet, no text may lie over another
 text, a symbol, a wire or a pin's number or name, and a part's reference
-and value must be nearer that part than any other.
+and value must be nearer that part than any other. What only makes a sheet
+harder to read, a net label over a power symbol, a wire through a framed
+label or a power symbol drawn over a wire, is a warning.
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ class DrawnText:
         box: The room it takes on the sheet.
         is_part: True if ``owner`` is one of the design's parts, whose
             body the text should stay nearest.
+        framed: True for a global label, whose text is centred on its
+            line, so a wire that runs on under it runs through its name.
     """
 
     owner: str
@@ -37,6 +41,7 @@ class DrawnText:
     text: str
     box: Box
     is_part: bool
+    framed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,10 +124,11 @@ def check_layout(drawing: Drawing) -> list[Finding]:
                     )
                 )
         for key, body in drawing.bodies.items():
-            # A net label ends on its own symbol's stub and may touch it.
-            if _overlap(text.box, body) and not (
-                text.name == "label" and key not in drawing.parts
-            ):
+            if not _overlap(text.box, body):
+                continue
+            if text.name == "label" and key not in drawing.parts:
+                findings.append(_untidy(f"{what} is drawn over a power symbol", where))
+            else:
                 findings.append(
                     Finding(
                         "L2",
@@ -143,6 +149,8 @@ def check_layout(drawing: Drawing) -> list[Finding]:
                         where,
                     )
                 )
+        if text.framed and any(_overlap(text.box, w) for w in drawing.wires):
+            findings.append(_untidy(f"a wire runs through {what}", where))
         if text.name != "label":
             if any(_overlap(text.box, wire) for wire in drawing.wires):
                 findings.append(
@@ -173,7 +181,22 @@ def check_layout(drawing: Drawing) -> list[Finding]:
                             where,
                         )
                     )
+    over = [
+        key.split("/")[0]
+        for key, body in drawing.bodies.items()
+        if key not in drawing.parts and any(_overlap(body, w) for w in drawing.wires)
+    ]
+    if over:
+        # One line for them all: a library whose power symbols are drawn round
+        # their pin gives one for each, and nobody can act on those.
+        at = ", ".join(dict.fromkeys(over))
+        findings.append(_untidy(f"power symbols are drawn over a wire, at {at}"))
     return findings
+
+
+def _untidy(message: str, where: Where | None = None) -> Finding:
+    """A warning for a drawing that is right but harder to read than it need be."""
+    return Finding("L2", "W_DRAWING_UNTIDY", "warning", message, where or Where())
 
 
 def _describe(text: DrawnText) -> str:

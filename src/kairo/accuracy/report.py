@@ -34,7 +34,8 @@ class AccuracyReport:
         design: The design's name.
         status: ``verified`` only if every requirement and check passed,
             and there was at least one; ``nothing checked`` if there was
-            none.
+            none, and ``verified on unproven parts`` where the sums hold
+            but rest on figures or pins no datasheet has confirmed.
         counts: How many results pass, fail and are unverified.
         tolerances: Every part tolerance in use, with its source, and
             every part that has none where one is needed.
@@ -45,6 +46,7 @@ class AccuracyReport:
             which the line spells out.
         simulation: What a simulation of the design would rest on
             (models, simulators, thresholds), when it was asked for.
+        unproven: The figures and pinouts no datasheet was found to prove.
     """
 
     design: str
@@ -55,6 +57,7 @@ class AccuracyReport:
     results: tuple[dict[str, Any], ...]
     policies: tuple[str, ...] = ()
     simulation: dict[str, Any] | None = None
+    unproven: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """The report as JSON-ready data, status and what to resolve first."""
@@ -67,6 +70,8 @@ class AccuracyReport:
             "tolerances": list(self.tolerances),
             "policies": list(self.policies),
         }
+        if self.unproven:
+            out["unproven_parts"] = list(self.unproven)
         if self.simulation is not None:
             out["simulation"] = self.simulation
         return out
@@ -97,6 +102,16 @@ class AccuracyReport:
                 )
         else:
             lines.append("Nothing: every result is established.")
+        if self.unproven:
+            lines += [
+                "",
+                "## Parts not proven",
+                "",
+                "Kairo did not find these in the part's datasheet. Each is a "
+                "guess until a person reads the page.",
+                "",
+            ]
+            lines += [f"- {line}" for line in self.unproven]
         lines += ["", "## Results", "", "| Check | Status | Found |", "|---|---|---|"]
         for result in self.results:
             lines.append(
@@ -125,6 +140,7 @@ def accuracy_report(
     design: Design,
     results: list[RequirementResult],
     dropped: Sequence[str] = (),
+    unproven: Sequence[str] = (),
 ) -> AccuracyReport:
     """Gather a design's accuracy from its requirement results.
 
@@ -133,6 +149,8 @@ def accuracy_report(
         results: The results of `evaluate_requirements`.
         dropped: A line for each requirement an earlier attempt had and
             this design lacks; any keeps the report from ``verified``.
+        unproven: A line for each figure or pinout not proven in a
+            datasheet; a design with any is ``verified on unproven parts``.
 
     Returns:
         The report.
@@ -238,6 +256,8 @@ def accuracy_report(
         if counts["fail"]
         else "unverified"
         if counts["unverified"] or dropped
+        else "verified on unproven parts"
+        if results and unproven
         else "verified"
         if results
         else "nothing checked"
@@ -253,4 +273,5 @@ def accuracy_report(
         ),
         tuple(lines),
         tuple(policies),
+        unproven=tuple(unproven),
     )

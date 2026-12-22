@@ -46,7 +46,7 @@ _RULES = [
     "'symbol_pins') gives. A pin number is accepted only for a symbol "
     "whose pins have no names, such as a resistor.",
     "Never give a value you were not given: leave it out. For a missing "
-    "tolerance Kairo uses its own wide default and the result says so; "
+    "tolerance or ambient Kairo uses its own wide default and says so; "
     "any other missing value leaves the result unverified, with what to "
     "supply. policy.margins 'stated' turns the defaults off.",
     "No coordinates, pin numbers for named pins, or identifiers: Kairo owns those.",

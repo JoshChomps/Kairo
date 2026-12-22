@@ -22,8 +22,8 @@ from pathlib import Path
 
 from kairo.library.index import LibraryIndex
 from kairo.pcb.board_writer import PlacedPart, Stackup, Track, Via, Zone
-from kairo.pcb.layout import Router
 from kairo.pcb.specctra import NetClass, read_ses, write_dsn
+from kairo.pcb.stages import Router
 from kairo.process import run_process
 
 #: Freerouting releases from 2.2 on are built for Java 25 (their manifests'

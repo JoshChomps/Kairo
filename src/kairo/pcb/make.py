@@ -29,7 +29,7 @@ import shutil
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,7 @@ from kairo.pcb.evaluate import Evaluation, evaluate, pair_skews
 from kairo.pcb.jlcpcb import bill, placement
 from kairo.pcb.layout import Laid, lay_out_board
 from kairo.pcb.route import find_freerouting, router_for
+from kairo.pcb.stages import Score
 from kairo.process import run_process
 
 #: DRC findings that stop a board being made, or made to work. Everything
@@ -75,8 +76,28 @@ FAB = "fab"
 _OWNER = re.compile(r"\bpad\b.* of ([A-Z]+[0-9]+)\b", re.IGNORECASE)
 #: The most passes the second routing stage runs.
 REJOIN_PASSES = 2
+#: Router passes in the quick route that judges a placement: enough to
+#: show which places route and which do not, at a fraction of a full
+#: routing's time. Kairo's own choice.
+QUICK_PASSES = 5
+#: The most placements judged before routing.
+PLACEMENTS = 4
 #: Unrouted nets listed in a summary; the rest are counted.
 LISTED = 12
+#: The router configurations a portfolio tries, in this order: the
+#: router's defaults, a layer change at half and at twice its price (cheap
+#: where one side is crowded, dear where vias take the room), and no
+#: preferred direction on any layer. The first ``tries`` of them run, all
+#: on the first one's places, and `Score` picks the winner. On the 112 dev
+#: boards (2026-12-11, `compare.py --best`) this is the order that helps
+#: most at each step, unmade connections 845, 773, 739, 721; a fifth and
+#: sixth (`present_growth=2`, `greed=1.6`) took them only to 705.
+PORTFOLIO: tuple[Settings, ...] = (
+    Settings(),
+    Settings(via_cost=4.0),
+    Settings(via_cost=16.0),
+    Settings(wrong_way=1.0),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +110,10 @@ class Made:
         router: The router used, or why none was.
         log: The router's output, if it ran.
         pairs: Each signal pair's measured skew (`pair_skews`).
+        tried: Each configuration a portfolio tried, as its `Score`, in
+            the order tried; empty when only one ran.
+        placed: Each placement tried, as its quick route's `Score` (the
+            index is the placement's salt); empty when only one was made.
     """
 
     laid: Laid
@@ -98,6 +123,8 @@ class Made:
     pairs: dict[str, dict[str, object]] = field(
         default_factory=dict[str, dict[str, object]]
     )
+    tried: list[dict[str, float]] = field(default_factory=list[dict[str, float]])
+    placed: list[dict[str, float]] = field(default_factory=list[dict[str, float]])
 
 
 def make_board(
@@ -111,6 +138,8 @@ def make_board(
     effort: float = 1.0,
     places: Mapping[str, tuple[float, float, float]] | None = None,
     engine: str = "kairo",
+    tries: int = 1,
+    placements: int = 1,
 ) -> Made:
     """Lay out, route and judge a built project's board.
 
@@ -129,43 +158,70 @@ def make_board(
             with its classes, no blocking DRC finding and 3 connections
             unmade; at the Default clearance, against Freerouting's 14
             clearance faults and 24 unmade.
+        tries: How many of the `PORTFOLIO` configurations Kairo's router
+            tries, each a whole layout judged by KiCad; the best by
+            `Score` is kept. Freerouting runs once whatever this is.
+        placements: How many placements Kairo's router judges first, each
+            by a quick route of `QUICK_PASSES` passes and its `Score`;
+            the full routing then runs on the best. Needs ``places``
+            unset.
 
     Returns:
         The board, its verdict and its measures.
+
+    Raises:
+        ValueError: If ``tries`` is not between 1 and the portfolio's size,
+            or ``placements`` not between 1 and `PLACEMENTS` or given
+            with ``places``.
     """
     if engine == "kairo":
-        laid = lay_out_board(
-            design,
-            project,
-            index,
-            cli,
-            effort=effort,
-            places=places,
-            router=kairo_router(index, settings=Settings(iterations=passes)),
-            rejoin=kairo_router(
-                index, settings=Settings(iterations=passes), stage="join"
-            ),
-            guide=lambda net, layers, along, roomy: kairo_router(
+        if not 1 <= tries <= len(PORTFOLIO):
+            raise ValueError(f"tries must be 1 to {len(PORTFOLIO)}, not {tries}")
+        if not 1 <= placements <= PLACEMENTS:
+            raise ValueError(f"placements must be 1 to {PLACEMENTS}, not {placements}")
+        if placements > 1 and places is not None:
+            raise ValueError("placements makes places afresh: leave places unset")
+        placed: list[Score] = []
+        if placements > 1:
+            quick = replace(PORTFOLIO[0], iterations=min(passes, QUICK_PASSES))
+            trials = [
+                _made(
+                    design,
+                    _lay_out_with(
+                        design,
+                        project,
+                        index,
+                        cli,
+                        quick,
+                        effort=effort,
+                        places=None,
+                        salt=salt,
+                    ),
+                )
+                for salt in range(placements)
+            ]
+            placed = [score(m, salt) for salt, m in enumerate(trials)]
+            places = trials[min(placed).index].laid.places
+        made: list[Made] = []
+        for base in PORTFOLIO[:tries]:
+            laid = _lay_out_with(
+                design,
+                project,
                 index,
-                settings=Settings(iterations=passes),
-                only={net},
-                layers=layers,
-                along=along,
-                roomy=roomy,
-            ),
-            # A mend routes a few nets: they settle in a few rounds.
-            mend=lambda nets: kairo_router(
-                index,
-                settings=Settings(iterations=min(passes, MEND_PASSES)),
-                stage="join",
-                only=nets,
-            ),
-        )
-        return Made(
-            laid,
-            evaluate(laid.text),
-            "Kairo's own router",
-            pairs=_pair_skews(design, laid),
+                cli,
+                replace(base, iterations=passes),
+                effort=effort,
+                # Every try routes the first one's places: the routers are
+                # compared on one board, and placing again costs time.
+                places=made[0].laid.places if made else places,
+            )
+            made.append(_made(design, laid))
+        quicks = [asdict(s) for s in placed]
+        if len(made) == 1:
+            return replace(made[0], placed=quicks)
+        scores = [score(m, k) for k, m in enumerate(made)]
+        return replace(
+            made[min(scores).index], tried=[asdict(s) for s in scores], placed=quicks
         )
     tool = find_freerouting(tools, passes=passes) if tools is not None else None
     # The second stage only joins what the fill and stitching left apart;
@@ -209,6 +265,68 @@ def make_board(
     return Made(laid, evaluate(laid.text), used, text, pairs=_pair_skews(design, laid))
 
 
+def _made(design: Design, laid: Laid) -> Made:
+    """A layout by Kairo's router, measured."""
+    return Made(
+        laid, evaluate(laid.text), "Kairo's own router", pairs=_pair_skews(design, laid)
+    )
+
+
+def _lay_out_with(
+    design: Design,
+    project: Path,
+    index: LibraryIndex,
+    cli: KicadCli,
+    tune: Settings,
+    *,
+    effort: float,
+    places: Mapping[str, tuple[float, float, float]] | None,
+    salt: int = 0,
+) -> Laid:
+    """One whole layout with Kairo's router at these settings."""
+    return lay_out_board(
+        design,
+        project,
+        index,
+        cli,
+        effort=effort,
+        places=places,
+        salt=salt,
+        router=kairo_router(index, settings=tune),
+        rejoin=kairo_router(index, settings=tune, stage="join"),
+        guide=lambda net, layers, along, roomy: kairo_router(
+            index, settings=tune, only={net}, layers=layers, along=along, roomy=roomy
+        ),
+        # A mend routes a few nets: they settle in a few rounds.
+        mend=lambda nets: kairo_router(
+            index,
+            settings=replace(tune, iterations=min(tune.iterations, MEND_PASSES)),
+            stage="join",
+            only=nets,
+        ),
+    )
+
+
+def score(made: Made, index: int) -> Score:
+    """A made board's standing in a portfolio (`kairo.pcb.stages.Score`).
+
+    Args:
+        made: The board.
+        index: Its configuration's place in the order tried.
+
+    Returns:
+        Its score: the errors are KiCad's findings of a blocking kind.
+    """
+    laid = made.laid
+    return Score(
+        laid.unconnected,
+        sum(n for kind, n in laid.violations.items() if kind in BLOCKING),
+        made.evaluation.vias,
+        round(made.evaluation.length, 3),
+        index,
+    )
+
+
 def _pair_skews(design: Design, laid: Laid) -> dict[str, dict[str, object]]:
     """The design's signal pairs as the board's copper has them."""
     if design.board is None:
@@ -239,8 +357,9 @@ def summarize(made: Made) -> dict[str, Any]:
         maker drew it), the unrouted connections by net, the wide nets
         drawn narrower than their class (for a current check), signal
         pairs with their verdicts, the router's own last word, and the
-        copper's measures. A pair over its limit keeps the board from
-        ready, and so does one that could not be measured.
+        copper's measures, and each configuration a portfolio tried with
+        its score. A pair over its limit keeps the board from ready, and
+        so does one that could not be measured.
     """
     laid = made.laid
     report: dict[str, Any] = dict(laid.report)
@@ -298,6 +417,7 @@ def summarize(made: Made) -> dict[str, Any]:
         "parity": laid.parity,
         "cosmetic": dict(cosmetic.most_common()),
         "fanout_left": laid.fanned_out[:LISTED],
+        **({"escape": laid.escaped} if laid.escaped else {}),
         "placement": laid.placement,
         "spacing_unchecked": {
             "count": len(laid.unstated),
@@ -324,6 +444,15 @@ def summarize(made: Made) -> dict[str, Any]:
             "bends": ev.bends,
             "bends_per_m": ev.bends_per_m,
         },
+        **({"heat_copper": laid.heat} if laid.heat else {}),
+        **(
+            {"decouplers": laid.prelaid["decouple"]["joined"]}
+            if laid.prelaid.get("decouple", {}).get("joined")
+            else {}
+        ),
+        **({"board_fill": laid.fill} if laid.fill else {}),
+        **({"portfolio": made.tried} if made.tried else {}),
+        **({"placements": made.placed} if made.placed else {}),
     }
 
 
@@ -345,6 +474,10 @@ MEND_PASSES = 10
 
 #: Few enough unrouted connections to name each net to route first.
 FEW = 10
+#: At or under this share of the board's area spanned by its parts, in
+#: percent, a ready board's next step suggests a smaller one. Kairo's own
+#: line: half the board empty is room a designer would not pay for.
+SPARSE = 50.0
 
 
 def next_step(summary: Mapping[str, Any], design: Design) -> str:
@@ -359,6 +492,15 @@ def next_step(summary: Mapping[str, Any], design: Design) -> str:
         blame.
     """
     if summary["ready"]:
+        fill = summary.get("board_fill", {})
+        if fill and fill["span_share"] <= SPARSE:
+            w, h = fill["smallest_mm"]
+            return (
+                "Nothing blocks fabrication; the fab folder holds the files. The "
+                f"parts span {fill['span_share']:g}% of the board: one about {w} by "
+                f"{h} mm would hold them (board.width and board.height, then "
+                "replace_places), if the enclosure allows."
+            )
         return "Nothing blocks fabrication; the fab folder holds the files."
     if summary["blocking"]:
         return (

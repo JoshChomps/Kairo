@@ -39,6 +39,9 @@ _KINDS = {"R": ("resistor", "ohm"), "C": ("capacitor", "F"), "L": ("inductor", "
 #: How far a design's value may be from the catalogue's and still be the
 #: same part: the listing's figures are text, so this allows for rounding.
 SAME_VALUE = 1e-3
+#: What a part's source starts with when the design gives none and Kairo adds
+#: figures. It was "user-stated", which then read as the user's own word.
+NO_SOURCE = "no source given"
 
 
 @dataclass(slots=True)
@@ -119,7 +122,7 @@ def fill(design: dict[str, Any], catalogue: Catalogue) -> tuple[dict[str, Any], 
             continue
         taken = _take(part, params, found, kind[1])
         if taken:
-            stated = part.get("source") or params.get("source") or "user-stated"
+            stated = part.get("source") or params.get("source") or NO_SOURCE
             cited = (
                 f"{stated}; {SOURCE} entry C{found.lcsc} for {found.mpn} (read "
                 f"{catalogue.date}, not checked against the datasheet): "
@@ -306,7 +309,7 @@ def fill_from_store(
                     )
         if not taken:
             continue
-        stated = part.get("source") or params.get("source") or "user-stated"
+        stated = part.get("source") or params.get("source") or NO_SOURCE
         cited = "; ".join(
             f"{where}: {', '.join(names)}" for where, names in taken.items()
         )

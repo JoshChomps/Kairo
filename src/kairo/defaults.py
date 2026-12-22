@@ -14,6 +14,13 @@ about one particular part that has no general answer, such as a
 regulator's dropout, a current limit, a thermal resistance or a ceramic
 capacitor's loss under DC bias. Those stay ``unverified`` until given.
 
+The one exception is the ambient temperature (owner's decision,
+2026-12-11), which is a fact about where the board lives, not about a
+part. With none stated, Kairo assumes the top of the industrial range,
+the range professional parts and products are most often specified over,
+lowered to the highest ambient any part on the board is rated for, so the
+assumption never asks more of a part than its maker does (`ambient`).
+
 The figures are Kairo's choices, set wide on purpose: a check that
 passes on them holds for any ordinary part, and a design that fails on
 them may pass once the real figure is given, which the result says. A
@@ -67,6 +74,13 @@ _PASSIVE_KINDS: dict[str, MarginKind] = {
 VOLTAGE_STRESS_SHARE = 80.0
 #: What a default's source reads, so a reader and a test can tell one.
 DEFAULT_SOURCE = "Kairo's default margin"
+#: The highest ambient Kairo assumes where a design states none, in degC:
+#: the top of the industrial range, -40 to +85 degC, which is also AEC-Q100
+#: Grade 3's ambient operating range (Renesas, "Temperature Ranges",
+#: renesas.com/en/support/technical-resources/temperature-ranges, read
+#: 2026-12-11: "Ind (Industrial) / Automotive Grade 3 (AEC-Q100 Grade 3)",
+#: -40 to +85). A part rated for less lowers it (`ambient`).
+DEFAULT_AMBIENT = 85.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +155,59 @@ def margin(design: Design, kind: MarginKind) -> float | None:
         return None
     changed = design.policy.default_margins.get(kind)
     return changed.value if changed is not None else DEFAULT_MARGINS[kind]
+
+
+@dataclass(frozen=True, slots=True)
+class Ambient:
+    """The ambient temperature a check reckons with, and where it came from.
+
+    Attributes:
+        value: The highest ambient, in degC.
+        source: The project's policy, or a line that begins with
+            `DEFAULT_SOURCE`.
+        is_default: True if Kairo assumed it.
+    """
+
+    value: float
+    source: str
+    is_default: bool = False
+
+
+def ambient(design: Design) -> Ambient | None:
+    """The highest ambient the board works in: stated, or Kairo's default.
+
+    Args:
+        design: The design, for its policy and its parts' ratings.
+
+    Returns:
+        The project's ``policy.ambient`` if stated. Otherwise
+        `DEFAULT_AMBIENT`, or the lowest ``t_a_max`` (a part's rated
+        highest ambient) on the board where that is lower; or ``None``
+        if the project uses stated figures only, or the caller is inside
+        `stated_only`.
+    """
+    stated = design.policy.ambient
+    if stated is not None:
+        return Ambient(stated.value, "the project's policy (ambient)")
+    if design.policy.margins == "stated" or _off.get():
+        return None
+    value = DEFAULT_AMBIENT
+    why = "the top of the industrial range (-40 to +85 degC, AEC-Q100 Grade 3)"
+    rated = [
+        (rating.value, ref)
+        for ref, part in design.components.items()
+        if (rating := part.quantity("t_a_max")) is not None
+    ]
+    if rated and min(rated)[0] < value:
+        value, ref = min(rated)
+        why = f"{ref}'s rated highest ambient, below the industrial range's 85 degC"
+    _note(f"ambient: {value:g} degC")
+    return Ambient(
+        value,
+        f"{DEFAULT_SOURCE} for the ambient ({value:g} degC): {why}; the design "
+        "states none (policy.ambient)",
+        True,
+    )
 
 
 def part_spread(

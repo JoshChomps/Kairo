@@ -114,9 +114,10 @@ def match(
             )
         else:
             notes.append(
-                f"No installed symbol is named like {mpn}: search by function "
-                "(library find_symbol, e.g. 'LDO 3.3V') or by a related part "
-                "number, then check its pins against the datasheet."
+                f"No installed symbol is named like {mpn}. Another part's symbol "
+                "is not to be drawn in its place: its pins may differ. If the user "
+                "named this part, tell them; they can add the maker's symbol in "
+                "KiCad, or choose a part that has one."
             )
         for found in symbols:
             default = index.symbol(found["lib_id"])

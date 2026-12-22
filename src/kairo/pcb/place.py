@@ -86,6 +86,8 @@ class Outline:
         copper: Its pads' box, unturned, or None where it has no pads.
         silk: The boxes of its top silkscreen drawing (lines, arcs,
             shapes, its stroke included), unturned; its texts left out.
+        rounds: Whether each pad is a circle, in the order of `pads`:
+            copper that is a disc, not the box of its size.
     """
 
     courtyard: Rect
@@ -95,6 +97,7 @@ class Outline:
     body: Rect | None = None
     copper: Rect | None = None
     silk: tuple[Rect, ...] = ()
+    rounds: tuple[bool, ...] = ()
 
 
 #: The turn that brings a footprint's side, as the library draws it, to its
@@ -147,6 +150,18 @@ def _reach(rect: Rect, side: str) -> float:
 STEP = 0.25
 #: Moves tried for each part.
 MOVES_PER_PART = 3000
+#: The global stage's price of overlapping courtyards, a square
+#: millimetre, at its start and its end: cheap enough at first for parts
+#: to pass one another, dear enough at last that few overlaps are left.
+LAM_START = 0.02
+LAM_END = 200.0
+#: The polish after settling: its share of the global stage's moves, and
+#: its starting temperature as a share of the global stage's.
+POLISH = 0.25
+POLISH_HEAT = 0.05
+#: What a square millimetre of another part standing in an IC's halo
+#: costs, the room it asks for its support parts.
+HALO_COST = 0.3
 #: What a millimetre outside its region costs a part.
 STRAY = 2.0
 #: A local part: at most this many pads (a capacitor, a resistor, a
@@ -174,6 +189,7 @@ def read_outline(index: LibraryIndex, footprint: str) -> Outline:
     pads: list[tuple[str, float, float]] = []
     sizes: list[tuple[float, float]] = []
     copper: list[str] = []
+    rounds: list[bool] = []
     metal: list[tuple[float, float]] = []
     fab: list[tuple[float, float]] = []
     silk: list[Rect] = []
@@ -199,6 +215,10 @@ def read_outline(index: LibraryIndex, footprint: str) -> Outline:
             number = str(node.items[1].value) if hasattr(node.items[1], "value") else ""  # type: ignore[union-attr]
             pads.append((number, px, py))
             copper.append(on)
+            shape = (
+                str(getattr(node.items[3], "value", "")) if len(node.items) > 3 else ""
+            )
+            rounds.append(shape == "circle")
             w = h = 0.0
             if size is not None:
                 w, h = (float(v) for v in size.values()[:2])
@@ -248,6 +268,7 @@ def read_outline(index: LibraryIndex, footprint: str) -> Outline:
         _box(fab),
         _box(metal),
         tuple(silk),
+        tuple(rounds),
     )
 
 
@@ -315,6 +336,15 @@ def _box(points: Sequence[tuple[float, float]]) -> Rect | None:
     )
 
 
+def round_pads(outline: Outline) -> set[str]:
+    """The pads of a footprint whose copper is a disc, as its library draws them."""
+    return {
+        number
+        for k, (number, _, _) in enumerate(outline.pads)
+        if k < len(outline.rounds) and outline.rounds[k]
+    }
+
+
 def placed_pads(
     outline: Outline, x: float, y: float, turn: float
 ) -> list[tuple[str, Rect, str]]:
@@ -365,6 +395,9 @@ class Item:
             needs more than the board's clearance gives: a power part,
             whose pours and stitching vias run between it and its
             neighbours.
+        halo: Room asked for beyond the margin, in mm, for the support
+            parts seated round an IC afterwards. Other parts may stand in
+            it at a price, so a crowded board still places.
     """
 
     ref: str
@@ -374,6 +407,7 @@ class Item:
     edge: str | None = None
     pads: Mapping[str, str] = field(default_factory=dict[str, str])
     margin: float | None = None
+    halo: float = 0.0
 
 
 def region(side: str, width: float, height: float) -> Rect:
@@ -461,7 +495,7 @@ def _cells(side: str) -> tuple[list[str], list[str]]:
 
 def _need(item: Item, clearance: float) -> float:
     """The board area a part takes: its courtyard grown by its margin."""
-    m = item.margin if item.margin is not None else clearance / 2
+    m = (item.margin if item.margin is not None else clearance / 2) + item.halo
     left, top, right, bottom = item.outline.courtyard
     if item.edge is not None and item.outline.body is not None:
         # What lies beyond the body on the side that faces out hangs off
@@ -509,6 +543,7 @@ def place(
     weights: Mapping[str, float] | None = None,
     effort: float = 1.0,
     seat: bool = True,
+    salt: int = 0,
 ) -> dict[str, tuple[float, float, float]]:
     """Place parts on a board of the given size.
 
@@ -528,6 +563,8 @@ def place(
         effort: A multiplier on the moves tried.
         seat: Whether to seat support parts at their ICs' pins; False
             anneals every part alike.
+        salt: Mixed into the anneal's seed: another salt gives another
+            placement of the same parts, 0 the usual one.
 
     Returns:
         Each part's x and y from the board's top-left corner, in mm, and
@@ -537,10 +574,16 @@ def place(
         PlacementError: If a region cannot hold its parts.
     """
     weights = weights or {}
+    if not items:
+        return {}
     # A bank's members stand in a row as one; seating parts at one member
     # would make it unlike the rest, and the row would not form.
     banked = {
-        ref for rows in _banked(items, clearance)[1].values() for ref, _, _ in rows
+        ref
+        for rows in _banked(items, clearance, max(width, height) - clearance)[
+            1
+        ].values()
+        for ref, _, _ in rows
     }
     bound = (
         {r: s for r, s in satellites(items, weights).items() if s.ic not in banked}
@@ -548,9 +591,9 @@ def place(
         else {}
     )
     if not bound:
-        return _anneal(items, width, height, clearance, weights, effort)
+        return _anneal(items, width, height, clearance, weights, effort, salt)
     first = _with_halos(items, bound, clearance)
-    placed = _anneal(first, width, height, clearance, weights, effort)
+    placed = _anneal(first, width, height, clearance, weights, effort, salt)
     return _seat(items, placed, bound, width, height, clearance, weights)
 
 
@@ -580,8 +623,11 @@ def satellites(
     net with; a net shared by fewer parts ties more strongly (a decoupler
     alone on its pin's net belongs at that pin; a pull-up on a bus
     belongs nowhere in particular). A net the placer weighs lightly (a
-    plane's, such as ground) ties nothing. A part tied equally to two ICs
-    serves neither. The block is the designer's word: a thermistor wired
+    plane's, such as ground) ties nothing. Parts tied equally to several
+    ICs (decouplers on a rail those ICs share) are shared out among those
+    ICs' pins on their most specific net, one pin after another and IC
+    after IC, as a designer gives each supply pin its own capacitor. The
+    block is the designer's word: a thermistor wired
     only to the monitor IC belongs on the FET it measures, and its block
     says so where its nets cannot.
 
@@ -599,6 +645,7 @@ def satellites(
         if len(item.outline.pads) >= IC_PADS and item.edge is None
     ]
     out: dict[str, Satellite] = {}
+    evens: dict[tuple[tuple[str, tuple[str, ...]], ...], list[tuple[str, float]]] = {}
     for item in items:
         if len(item.outline.pads) > LOCAL_PADS or item.edge is not None:
             continue
@@ -608,6 +655,9 @@ def satellites(
             if not net.startswith("unconnected-") and weights.get(net, 1.0) >= 0.1
         }
         ties: list[tuple[float, str, tuple[str, ...]]] = []
+        # The net that ties most specifically: a pull-up's signal before
+        # its rail, a decoupler's rail (ground ties nothing).
+        keen = min(nets, key=lambda n: (len(members[n]), n), default="")
         for ic in ics:
             if ic.block != item.block:
                 continue
@@ -618,10 +668,41 @@ def satellites(
             pins = tuple(sorted(num for num, n in ic.pads.items() if n in shared))
             ties.append((score, ic.ref, pins))
         ties.sort(key=lambda t: (-t[0], t[1]))
-        if not ties or (len(ties) > 1 and ties[1][0] >= ties[0][0] - 1e-9):
+        if not ties:
+            continue
+        top = [t for t in ties if t[0] >= ties[0][0] - 1e-9]
+        if len(top) > 1:
+            ics_of = {ic.ref: ic for ic in ics}
+            key = tuple(
+                (
+                    ref,
+                    tuple(
+                        sorted(n for n, net in ics_of[ref].pads.items() if net == keen)
+                    )
+                    or pins,
+                )
+                for _, ref, pins in top
+            )
+            evens.setdefault(key, []).append((item.ref, top[0][0]))
             continue
         score, ic, pins = ties[0]
         out[item.ref] = Satellite(ic, pins, round(score, 6))
+    for key, shared_out in evens.items():
+        # IC after IC at each pin, the IC with the most pins first.
+        ranked = sorted(key, key=lambda k: (-len(k[1]), k[0]))
+        deepest = max(len(pins) for _, pins in ranked)
+        slots = [
+            (ref, pins[k])
+            for k in range(deepest)
+            for ref, pins in ranked
+            if k < len(pins)
+        ]
+        order = sorted(
+            shared_out, key=lambda s: (s[0].rstrip("0123456789"), _number(s[0]), s[0])
+        )
+        for n, (ref, score) in enumerate(order):
+            ic, pin = slots[n % len(slots)]
+            out[ref] = Satellite(ic, (pin,), round(score, 6))
     return out
 
 
@@ -707,10 +788,12 @@ HALO = 2.0
 def _with_halos(
     items: Sequence[Item], bound: Mapping[str, Satellite], clearance: float
 ) -> list[Item]:
-    """The parts to anneal first: support parts out, their ICs grown to hold them.
+    """The parts to anneal first: support parts out, room asked round their ICs.
 
-    An IC's margin grows so the ring round it holds `HALO` times its
-    support parts' area (each courtyard grown by the clearance). Each
+    An IC asks for a ring round it (its `halo`) that holds `HALO` times its
+    support parts' area (each courtyard grown by the clearance). The ring is
+    a price, not a wall: on a crowded board other parts stand in it and the
+    support parts are seated as near as they then fit. Each
     support part's nets that are not the IC's own become pads of the IC
     at the pin the part serves, so they pull on the IC from there.
     """
@@ -754,7 +837,9 @@ def _with_halos(
             item.outline.silk,
         )
         out.append(
-            Item(item.ref, outline, item.block, item.side, None, nets, m + depth)
+            Item(
+                item.ref, outline, item.block, item.side, None, nets, item.margin, depth
+            )
         )
     return out
 
@@ -836,6 +921,67 @@ def _rings(reach: float) -> list[tuple[float, float]]:
     return spots
 
 
+def _certainly_blocked(
+    state: _State,
+    k: int,
+    base: tuple[float, float],
+    n: int,
+    turns: Sequence[float],
+    waiting: set[int],
+) -> dict[float, bytearray] | None:
+    """For each turn, the grid spots round a base where a part surely overlaps another.
+
+    The spots are the base plus `STEP` times every pair of whole numbers
+    from `-n` to `n`, row by row. A part's box is its courtyard moved,
+    so the spots where it overlaps a seated part form one rectangle of
+    the grid; it is marked a cell short of its edge on every side, so a
+    spot on or near the boundary is still left to the exact check and the
+    answer is never changed, only found sooner. Checking every spot
+    against its neighbours cost the seating search nearly all of its time
+    on crowded boards. An edge part's box is clipped to the board, not
+    moved, so it is not marked (`None`).
+    """
+    if state.parts[k].item.edge is not None:
+        return None
+    bx, by = base
+    size = 2 * n + 1
+    reach = n * STEP
+    out: dict[float, bytearray] = {}
+    for turn in turns:
+        rect = state.box(k, bx, by, turn)
+        left, top, right, bottom = (
+            rect[0] - bx,
+            rect[1] - by,
+            rect[2] - bx,
+            rect[3] - by,
+        )
+        grid = bytearray(size * size)
+        window = (
+            bx - reach + left,
+            by - reach + top,
+            bx + reach + right,
+            by + reach + bottom,
+        )
+        for j in state.bins.near(window):
+            if j == k or j in waiting:
+                continue
+            o = state.parts[j].rect
+            # A spot i overlaps o across when o[0] < bx + i * STEP + right and
+            # bx + i * STEP + left < o[2]; the same down.
+            lo_i = max(-n, math.floor((o[0] - right - bx) / STEP) + 2)
+            hi_i = min(n, math.ceil((o[2] - left - bx) / STEP) - 2)
+            lo_j = max(-n, math.floor((o[1] - bottom - by) / STEP) + 2)
+            hi_j = min(n, math.ceil((o[3] - top - by) / STEP) - 2)
+            if lo_i > hi_i or lo_j > hi_j:
+                continue
+            row = b"\x01" * (hi_i - lo_i + 1)
+            for j_row in range(lo_j, hi_j + 1):
+                start = (j_row + n) * size + lo_i + n
+                grid[start : start + len(row)] = row
+        out[turn] = grid
+    return out
+
+
 def _nearest_spot(
     state: _State,
     k: int,
@@ -846,18 +992,6 @@ def _nearest_spot(
 ) -> tuple[float, float, float] | None:
     """Of the free spots nearest a target, the one that makes a part's nets shortest."""
     item = state.parts[k].item
-    # Only parts that could touch a spot within reach need checking.
-    span = reach + 20
-    near = [
-        j
-        for j, p in enumerate(state.parts)
-        if j != k
-        and j not in waiting
-        and p.rect[0] < target[0] + span
-        and p.rect[2] > target[0] - span
-        and p.rect[1] < target[1] + span
-        and p.rect[3] > target[1] - span
-    ]
     # Each of its nets' extent over the parts already placed.
     spans: dict[str, tuple[float, float, float, float]] = {}
     for number, net in item.pads.items():
@@ -874,22 +1008,38 @@ def _nearest_spot(
                 max(y for _, y in pts),
             )
     pads = state.pad_at[k]
+    turns = (0.0, 90.0, 180.0, 270.0)
+    # Each pad's offset at each turn, worked out once rather than per spot.
+    offset_at = {
+        turn: {n: rotate(*pads.get(n, (0.0, 0.0)), turn) for n in spans}
+        for turn in turns
+    }
     found: list[tuple[float, float, float, float]] = []
     bx, by = _snap(target[0]), _snap(target[1])
+    n = math.ceil(reach / STEP)
+    size = 2 * n + 1
+    blocked = _certainly_blocked(state, k, (bx, by), n, turns, waiting)
     for dx, dy in offsets:
         x, y = bx + dx, by + dy
-        for turn in (0.0, 90.0, 180.0, 270.0):
+        cell = (round(dy / STEP) + n) * size + round(dx / STEP) + n
+        for turn in turns:
+            if blocked is not None and blocked[turn][cell]:
+                continue
             rect = state.box(k, x, y, turn)
+            # The spatial index holds every seated part under its halo, which
+            # holds its courtyard; parts still waiting are off the board.
             if not state.inside(rect) or any(
-                _overlap(rect, state.parts[j].rect) for j in near
+                _overlap(rect, state.parts[j].rect)
+                for j in state.bins.near(rect)
+                if j != k and j not in waiting
             ):
                 continue
             if not state.fronts_clear(k, x, y, turn):
                 continue
             cost = 0.0
+            rotated = offset_at[turn]
             for number, (left, top, right, bottom) in spans.items():
-                px, py = pads.get(number, (0.0, 0.0))
-                ox, oy = rotate(px, py, turn)
+                ox, oy = rotated[number]
                 ax, ay = x + ox, y + oy
                 cost += state.weights.get(item.pads[number], 1.0) * (
                     max(right, ax) - min(left, ax) + max(bottom, ay) - min(top, ay)
@@ -910,19 +1060,26 @@ def _anneal(
     clearance: float,
     weights: Mapping[str, float],
     effort: float,
+    salt: int = 0,
 ) -> dict[str, tuple[float, float, float]]:
     """Pack the parts in their regions, then anneal them; see the module's notes."""
-    units, rows = _banked(items, clearance)
+    units, rows = _banked(items, clearance, max(width, height) - clearance)
     parts = [_Part(item) for item in units]
     margin = clearance / 2
-    seed = hashlib.sha256(
-        "|".join(f"{p.item.ref}:{p.item.outline.courtyard}" for p in parts).encode()
-    ).digest()
+    named = "|".join(f"{p.item.ref}:{p.item.outline.courtyard}" for p in parts)
+    seed = hashlib.sha256((named if not salt else f"{named}#{salt}").encode()).digest()
     rng = random.Random(seed)
     plan = floorplan(units, width, height, clearance)
     state = _State(parts, width, height, margin, weights, plan)
-    state.start()
-    state.anneal(rng, max(1, round(MOVES_PER_PART * effort * len(parts))))
+    moves = max(1, round(MOVES_PER_PART * effort * len(parts)))
+    # Global stage: parts may pass through one another at a price that
+    # rises until overlaps are dearer than any wiring they save; then each
+    # is settled at the nearest free spot, and a short cool anneal with
+    # overlaps refused polishes what settling moved.
+    state.start(spill=True)
+    state.anneal(rng, moves, lam=(LAM_START, LAM_END))
+    state.legalize()
+    state.anneal(rng, max(1, round(moves * POLISH)), heat_share=POLISH_HEAT)
     placed: dict[str, tuple[float, float, float]] = {}
     for p in parts:
         turn = p.turn % 360
@@ -937,7 +1094,7 @@ _JOIN = "|"
 
 
 def _banked(
-    items: Sequence[Item], clearance: float
+    items: Sequence[Item], clearance: float, limit: float = math.inf
 ) -> tuple[list[Item], dict[str, list[tuple[str, float, float]]]]:
     """Parts in parallel made one row each, as a designer lays out a FET bank.
 
@@ -949,6 +1106,12 @@ def _banked(
     row running across the line that divides their shared nets' pads, so
     each shared net's pads line up along one edge of the row, where a pour
     can take them all.
+
+    Args:
+        items: Every part.
+        clearance: Room kept between courtyards, in mm.
+        limit: The longest a row may be, in mm; a longer bank stands as
+            several rows.
 
     Returns:
         The items to place, a bank as one item, and for each bank its
@@ -1008,38 +1171,50 @@ def _banked(
         spread_y = max(c[1] for c in centres) - min(c[1] for c in centres)
         across = spread_y >= spread_x
         pitch = (right - left if across else bottom - top) + clearance
-        offsets = [
-            (m.ref, k * pitch if across else 0.0, 0.0 if across else k * pitch)
-            for k, m in enumerate(bank)
-        ]
-        last = len(bank) - 1
-        courtyard = (
-            left,
-            top,
-            right + (last * pitch if across else 0.0),
-            bottom + (0.0 if across else last * pitch),
+        # A row longer than the board would fit nowhere, so a long bank
+        # (a keyboard's switches, say) stands as several rows side by side.
+        per = (
+            len(bank)
+            if math.isinf(limit)
+            else max(1, int((limit + clearance) // pitch))
         )
-        pads: list[tuple[str, float, float]] = []
-        nets: dict[str, str] = {}
-        for (ref, dx, dy), member in zip(offsets, bank, strict=True):
-            for number, x, y in member.outline.pads:
-                key = f"{ref}{_JOIN}{number}"
-                pads.append((key, x + dx, y + dy))
-                if number in member.pads:
-                    nets[key] = member.pads[number]
-        name = f"bank:{','.join(m.ref for m in bank)}"
-        units.append(
-            Item(
-                name,
-                Outline(courtyard, tuple(pads)),
-                first.block,
-                first.side,
-                None,
-                nets,
-                first.margin,
+        for start in range(0, len(bank), per):
+            row = bank[start : start + per]
+            if len(row) == 1:
+                units.append(row[0])
+                continue
+            offsets = [
+                (m.ref, k * pitch if across else 0.0, 0.0 if across else k * pitch)
+                for k, m in enumerate(row)
+            ]
+            last = len(row) - 1
+            courtyard = (
+                left,
+                top,
+                right + (last * pitch if across else 0.0),
+                bottom + (0.0 if across else last * pitch),
             )
-        )
-        rows[name] = offsets
+            pads: list[tuple[str, float, float]] = []
+            nets: dict[str, str] = {}
+            for (ref, dx, dy), member in zip(offsets, row, strict=True):
+                for number, x, y in member.outline.pads:
+                    key = f"{ref}{_JOIN}{number}"
+                    pads.append((key, x + dx, y + dy))
+                    if number in member.pads:
+                        nets[key] = member.pads[number]
+            name = f"bank:{','.join(m.ref for m in row)}"
+            units.append(
+                Item(
+                    name,
+                    Outline(courtyard, tuple(pads)),
+                    first.block,
+                    first.side,
+                    None,
+                    nets,
+                    first.margin,
+                )
+            )
+            rows[name] = offsets
     return units, rows
 
 
@@ -1084,12 +1259,23 @@ class _State:
             k: zones for k, p in enumerate(parts) if (zones := _fronts(p.item))
         }
         self.nets_on = [set(p.item.pads.values()) for p in parts]
+        self.bins = _Bins()
+        # The price of a square millimetre of courtyards overlapping: None
+        # while overlaps are refused outright, a number while the global
+        # stage lets parts pass through one another.
+        self.lam: float | None = None
+        self.courts: dict[tuple[int, float], Rect] = {}
 
     # -- geometry -------------------------------------------------------
 
     def box(self, i: int, x: float, y: float, turn: float) -> Rect:
         item = self.parts[i].item
-        left, top, right, bottom = turned(item.outline.courtyard, turn)
+        court = self.courts.get((i, turn))
+        if court is None:
+            # A courtyard turns the same way every time; the anneal asks for
+            # it hundreds of thousands of times.
+            court = self.courts[(i, turn)] = turned(item.outline.courtyard, turn)
+        left, top, right, bottom = court
         m = item.margin if item.margin is not None else self.margin
         rect = (x + left - m, y + top - m, x + right + m, y + bottom + m)
         # Courtyard beyond the edge an edge part stands on hangs off the board.
@@ -1112,13 +1298,41 @@ class _State:
         )
 
     def clear(self, i: int, rect: Rect, ignore: tuple[int, ...] = ()) -> bool:
-        for j, other in enumerate(self.parts):
+        for j in self.bins.near(rect):
             if j == i or j in ignore:
                 continue
-            o = other.rect
-            if rect[0] < o[2] and o[0] < rect[2] and rect[1] < o[3] and o[1] < rect[3]:
+            if _overlap(rect, self.parts[j].rect):
                 return False
         return True
+
+    def halo(self, i: int, rect: Rect) -> Rect:
+        """A part's box grown by the room it asks for its support parts."""
+        h = self.parts[i].item.halo
+        return (rect[0] - h, rect[1] - h, rect[2] + h, rect[3] + h) if h else rect
+
+    def crowding(self, i: int, rect: Rect, ignore: tuple[int, ...] = ()) -> float:
+        """What a part's box costs where it overlaps other parts.
+
+        Courtyards overlapping cost `lam` a square millimetre (nothing
+        while overlaps are refused, since none can stand); a part standing
+        in another's halo costs `HALO_COST` a square millimetre.
+        """
+        own = self.halo(i, rect)
+        total = 0.0
+        for j in self.bins.near(own):
+            if j == i or j in ignore:
+                continue
+            core = self.parts[j].rect
+            hard = _common(rect, core)
+            soft = _common(own, core) + _common(rect, self.halo(j, core)) - 2 * hard
+            total += hard * (self.lam or 0.0) + HALO_COST * soft
+        return total
+
+    def _crowd(self, moved: tuple[int, ...]) -> float:
+        # Each pair of moved parts is counted once, by the first of them.
+        return sum(
+            self.crowding(i, self.parts[i].rect, moved[:k]) for k, i in enumerate(moved)
+        )
 
     def pad(self, i: int, number: str) -> tuple[float, float]:
         p = self.parts[i]
@@ -1153,6 +1367,8 @@ class _State:
             if j == i or j in ignore:
                 continue
             p = self.parts[j]
+            if not math.isfinite(p.rect[0]):
+                continue
             for zone, net in zones:
                 if net not in nets and _overlap(rect, _placed(zone, p.x, p.y, p.turn)):
                     return False
@@ -1172,8 +1388,18 @@ class _State:
 
     # -- building -------------------------------------------------------
 
-    def start(self) -> None:
-        """Pack each region's parts in shelves, edge parts first against their edge."""
+    def start(self, spill: bool = False) -> None:
+        """Pack each region's parts in shelves, edge parts first against their edge.
+
+        Args:
+            spill: Where a part finds no free spot, set it down in its
+                region over the others, for the global stage to sort out,
+                rather than give up.
+
+        Raises:
+            PlacementError: If a part finds no free spot and ``spill`` is
+                off, or it is larger than the board.
+        """
         order = sorted(
             range(len(self.parts)),
             key=lambda i: (
@@ -1190,6 +1416,8 @@ class _State:
                 else [0.0, 90.0]
             )
             spot = self._free_spot(i, turns)
+            if spot is None and spill:
+                spot = self._spill_spot(i, turns)
             if spot is None:
                 raise PlacementError(
                     f"{item.ref} ({item.block}) finds no room on the board; "
@@ -1219,13 +1447,37 @@ class _State:
                         return (x, y, turn)
         return None
 
-    def _scan(self, area: Rect, box: Rect, item: Item) -> list[tuple[float, float]]:
+    def _spill_spot(
+        self, i: int, turns: list[float]
+    ) -> tuple[float, float, float] | None:
+        """The spot nearest the middle of a part's region where it lies on the board."""
+        item = self.parts[i].item
+        left, top, right, bottom = self.regions[i]
+        mx, my = (left + right) / 2, (top + bottom) / 2
+        for area in ((left, top, right, bottom), (0.0, 0.0, self.width, self.height)):
+            for turn in turns:
+                box = turned(item.outline.courtyard, turn)
+                spots = [
+                    (x, y)
+                    for x, y in self._scan(area, box, item)
+                    if self.inside(self.box(i, x, y, turn))
+                ]
+                if spots:
+                    x, y = min(
+                        spots, key=lambda s: (abs(s[0] - mx) + abs(s[1] - my), s)
+                    )
+                    return (x, y, turn)
+        return None
+
+    def _scan(
+        self, area: Rect, box: Rect, item: Item, stride: int = 4
+    ) -> list[tuple[float, float]]:
         """Candidate origins inside an area, on the grid, in reading order."""
         m = item.margin if item.margin is not None else self.margin
         edge = item.edge
         left, top, right, bottom = area
-        xs = _steps(left - box[0] + m, right - box[2] - m)
-        ys = _steps(top - box[1] + m, bottom - box[3] - m)
+        xs = _steps(left - box[0] + m, right - box[2] - m, stride)
+        ys = _steps(top - box[1] + m, bottom - box[3] - m, stride)
         if edge is None:
             return [(x, y) for y in ys for x in xs]
         # How far in the origin sits from the edge: the body flush with it,
@@ -1255,18 +1507,131 @@ class _State:
         p = self.parts[i]
         p.x, p.y, p.turn = x, y, turn
         p.rect = self.box(i, x, y, turn)
+        self.bins.put(i, self.halo(i, p.rect))
+
+    def _park(self, i: int) -> None:
+        """Take a part off the board while the others are settled."""
+        self.parts[i].rect = _NOWHERE
+        self.bins.put(i, _NOWHERE)
+
+    def legal(self, i: int, x: float, y: float, turn: float) -> bool:
+        """Whether a part may stand there: on the board, clear of every other."""
+        rect = self.box(i, x, y, turn)
+        return (
+            self.inside(rect)
+            and self.clear(i, rect)
+            and self.fronts_clear(i, x, y, turn)
+        )
+
+    def legalize(self) -> None:
+        """Settle every part where no two overlap, each moved as little as it can be.
+
+        Edge parts go first, then the largest: each keeps its spot if it is
+        free, else takes the nearest free one (an edge part slides along
+        its edge, any other may also turn). This is the legalisation step
+        of global placement (as in Tetris-style legalisers, Hill, US patent
+        6,370,673, 2002): the global stage settled where parts belong, this
+        only clears the overlaps it left.
+
+        Raises:
+            PlacementError: If a part fits nowhere on the board.
+        """
+        n = len(self.parts)
+        wanted = [(p.x, p.y, p.turn) for p in self.parts]
+        order = sorted(
+            range(n),
+            key=lambda i: (
+                self.parts[i].item.edge is None,
+                -_area(self.parts[i].item.outline.courtyard),
+                self.parts[i].item.ref,
+            ),
+        )
+        for i in range(n):
+            self._park(i)
+        for i in order:
+            x, y, turn = wanted[i]
+            spot = (
+                (x, y, turn)
+                if self.legal(i, x, y, turn)
+                else self._nearest_free(i, x, y, turn)
+            )
+            if spot is None:
+                item = self.parts[i].item
+                raise PlacementError(
+                    f"{item.ref} ({item.block}) finds no room on the board; "
+                    "give its block a larger side or the board more room"
+                )
+            self._set(i, *spot)
+
+    def _nearest_free(
+        self, i: int, x: float, y: float, turn: float
+    ) -> tuple[float, float, float] | None:
+        """The free spot nearest a wanted one, looked for ring by ring."""
+        item = self.parts[i].item
+        if item.edge is not None:
+            box = turned(item.outline.courtyard, turn)
+            along = sorted(
+                self._scan((0.0, 0.0, self.width, self.height), box, item, stride=1),
+                key=lambda s: (abs(s[0] - x) + abs(s[1] - y), s),
+            )
+            for sx, sy in along:
+                if self.legal(i, sx, sy, turn):
+                    return (sx, sy, turn)
+            return None
+        turns = [turn, (turn + 90) % 360, (turn + 180) % 360, (turn + 270) % 360]
+        stride = 2 * STEP
+        reach = int(math.hypot(self.width, self.height) / stride) + 1
+        bx, by = _snap(x), _snap(y)
+        for r in range(reach + 1):
+            ring = [(dx, dy) for dx in range(-r, r + 1) for dy in (-r, r)] + [
+                (dx, dy) for dx in (-r, r) for dy in range(-r + 1, r)
+            ]
+            ring.sort(key=lambda d: (d[0] * d[0] + d[1] * d[1], d))
+            for dx, dy in ring:
+                sx, sy = round(bx + dx * stride, 4), round(by + dy * stride, 4)
+                for t in turns:
+                    if self.legal(i, sx, sy, t):
+                        return (sx, sy, t)
+        return None
 
     # -- improving ------------------------------------------------------
 
-    def anneal(self, rng: random.Random, moves: int) -> None:
+    def anneal(
+        self,
+        rng: random.Random,
+        moves: int,
+        *,
+        heat_share: float = 1.0,
+        lam: tuple[float, float] | None = None,
+    ) -> None:
+        """Move, turn and swap parts, keeping a change by the Metropolis rule.
+
+        Args:
+            rng: The seeded source of every random choice.
+            moves: Moves to try.
+            heat_share: The starting temperature as a share of the usual,
+                lower for a polish of a placement already good.
+            lam: The price of overlapping courtyards, a square millimetre,
+                at the start and at the end, rising geometrically between;
+                None refuses every overlap (the global stage passes
+                parts through one another, as TimberWolf does: Sechen and
+                Sangiovanni-Vincentelli, IEEE JSSC 20, 1985).
+        """
         n = len(self.parts)
         span = max(self.width, self.height) / 4
         hot = max(1.0, sum(self.cost_of.values()) / max(1, len(self.cost_of)) / 4)
+        hot *= heat_share
         cold = 0.01
-        cooling = (cold / hot) ** (1 / moves)
+        cooling = (cold / hot) ** (1 / moves) if hot > cold else 1.0
         heat = hot
+        grow = 1.0
+        if lam is not None:
+            self.lam = lam[0]
+            grow = (lam[1] / lam[0]) ** (1 / moves)
         for _ in range(moves):
             heat *= cooling
+            if self.lam is not None:
+                self.lam *= grow
             i = rng.randrange(n)
             item = self.parts[i].item
             kind = rng.random()
@@ -1304,23 +1669,30 @@ class _State:
     ) -> None:
         moved = tuple(m[0] for m in moves)
         rects = [self.box(i, x, y, t) for i, x, y, t in moves]
+        # While overlaps are priced rather than refused, only the board's
+        # edge is a wall; the pin fronts are kept once parts are settled.
+        strict = self.lam is None
         for (i, x, y, t), rect in zip(moves, rects, strict=True):
-            if not self.inside(rect) or not self.clear(i, rect, moved):
+            if not self.inside(rect):
                 return
-            if self.fronts and not self.fronts_clear(i, x, y, t, moved):
+            if strict and not self.clear(i, rect, moved):
                 return
-        if len(rects) == 2:
-            a, b = rects
-            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+            if strict and self.fronts and not self.fronts_clear(i, x, y, t, moved):
                 return
+        if strict and len(rects) == 2 and _overlap(rects[0], rects[1]):
+            return
         old = [(i, self.parts[i].x, self.parts[i].y, self.parts[i].turn) for i in moved]
-        before = sum(self.stray(i) for i in moved)
+        before = sum(self.stray(i) for i in moved) + self._crowd(moved)
         touched = {name for i in moved for name in self.nets_of[i]}
         before += sum(self.cost_of[name] for name in touched)
         for i, x, y, t in moves:
             self._set(i, x, y, t)
         after_nets = {name: self.net_cost(name) for name in touched}
-        after = sum(self.stray(i) for i in moved) + sum(after_nets.values())
+        after = (
+            sum(self.stray(i) for i in moved)
+            + sum(after_nets.values())
+            + self._crowd(moved)
+        )
         change = after - before
         if change <= 0 or rng.random() < math.exp(-change / heat):
             self.cost_of.update(after_nets)
@@ -1480,10 +1852,60 @@ def _snap_down(value: float) -> float:
     return round(math.floor(round(value / STEP, 6)) * STEP, 4)
 
 
-def _steps(low: float, high: float) -> list[float]:
+def _steps(low: float, high: float, stride: int = 4) -> list[float]:
+    """Grid points between two bounds, every `stride`-th one.
+
+    Coarser than the grid while looking for a first spot; the anneal then
+    refines it.
+    """
     start, end = _snap(low), _snap_down(high)
     count = round((end - start) / STEP) + 1
-    # Coarser than the grid while looking for a first spot; the anneal
-    # refines it.
-    stride = 4
     return [round(start + k * STEP, 4) for k in range(0, max(count, 0), stride)]
+
+
+def _common(a: Rect, b: Rect) -> float:
+    """The area two boxes share, in square millimetres."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+#: The side of a bucket of the placer's spatial index, in mm: about a
+#: small IC, so a part looks at a handful of buckets.
+BIN = 4.0
+
+
+class _Bins:
+    """Which parts stand near a box: a uniform grid of buckets.
+
+    Checking a move against every part made each move cost O(n); with
+    buckets it costs the parts nearby, O(1) for parts of bounded size.
+    """
+
+    def __init__(self) -> None:
+        self.cells: dict[tuple[int, int], set[int]] = {}
+        self.at: dict[int, list[tuple[int, int]]] = {}
+
+    @staticmethod
+    def _keys(rect: Rect) -> list[tuple[int, int]]:
+        if not math.isfinite(rect[0]):
+            return []
+        x0, y0 = math.floor(rect[0] / BIN), math.floor(rect[1] / BIN)
+        x1, y1 = math.floor(rect[2] / BIN), math.floor(rect[3] / BIN)
+        return [(i, j) for i in range(x0, x1 + 1) for j in range(y0, y1 + 1)]
+
+    def put(self, k: int, rect: Rect) -> None:
+        for key in self.at.pop(k, ()):
+            self.cells[key].discard(k)
+        keys = self._keys(rect)
+        self.at[k] = keys
+        for key in keys:
+            self.cells.setdefault(key, set()).add(k)
+
+    def near(self, rect: Rect) -> set[int]:
+        out: set[int] = set()
+        for key in self._keys(rect):
+            found = self.cells.get(key)
+            if found:
+                out |= found
+        return out

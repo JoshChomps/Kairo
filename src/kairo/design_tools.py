@@ -37,7 +37,14 @@ from kairo.accuracy.report import REPORT_FILE, accuracy_report
 from kairo.calc import CATALOGUE, Given, calculate
 from kairo.calc.options import compare_options, read_candidate, read_requirements
 from kairo.ir import Design, PatchError, apply_patch, design_schema, parse_patch
-from kairo.ir.models import DRAFT, PARAMETERS, PIN_ROLES, PinRole, nested_requirement
+from kairo.ir.models import (
+    DRAFT,
+    PARAMETERS,
+    PIN_ROLES,
+    USER_STATED,
+    PinRole,
+    nested_requirement,
+)
 from kairo.ir.schema import EXAMPLE
 from kairo.ir.text import TEXT_SHAPE, ReadText, TextError, is_text, read_text
 from kairo.kicad.cli import ErcResult
@@ -60,7 +67,7 @@ from kairo.kicad.transaction import (
 )
 from kairo.library import LibraryIndex
 from kairo.library.grounding import Grounded, GroundingError, ground
-from kairo.library.kinds import is_testpoint
+from kairo.library.kinds import is_terminal, is_testpoint
 from kairo.parts import Fact, Part, PartsError, PartStore, Source
 from kairo.parts.catalogue import (
     FILE_NAME,
@@ -69,17 +76,22 @@ from kairo.parts.catalogue import (
     CataloguePart,
 )
 from kairo.parts.distributors import Distributors, lifecycle_of, same_number
+from kairo.parts.evidence import is_about, own_figures, read_sheet
 from kairo.parts.fill import Filled, Remembered, fill, fill_from_store
 from kairo.parts.library_match import generic, match
 from kairo.parts.links import LinkedPart, LinkError, is_link, read_link
-from kairo.units import QuantityError, parse_quantity
+from kairo.parts.proving import Specs, fill_from_sheets, prove, prove_facts
+from kairo.units import Quantity, QuantityError, format_quantity, parse_quantity
 from kairo.verify.checklist import FOR_THE_MODEL, checklist
 from kairo.verify.connectivity import RAILS, connectivity
 from kairo.verify.findings import Finding
-from kairo.verify.layout import check_layout
 from kairo.verify.report import make_report
-from kairo.verify.requirements import RequirementResult, evaluate_requirements
-from kairo.verify.review import review_design
+from kairo.verify.requirements import (
+    RequirementResult,
+    evaluate_requirements,
+    not_checked,
+)
+from kairo.verify.review import Remark, review_design
 from kairo.verify.structure import check_structure
 
 if TYPE_CHECKING:
@@ -101,6 +113,14 @@ SESSIONS_FOLDER = "sessions"
 TOPOLOGIES = ("ldo", "buck", "boost")
 #: The most unreadable lines one refusal of a design's text lists.
 MAX_LINES = 20
+#: What a search's value looks like, by the kind of part.
+_VALUE_LIKE = {
+    "resistor": "10k",
+    "capacitor": "10uF",
+    "inductor": "15uH",
+    "led": "2.1V",
+    "regulator": "3.3V",
+}
 #: Rows of a datasheet shown in one answer.
 DATASHEET_ROWS = 40
 #: The most faults, and the most suggestions, one review lists.
@@ -166,6 +186,7 @@ class DesignTools:
         self._catalogue_found: Catalogue | None = None
         self._filled: Filled | None = None
         self._remembered: Remembered | None = None
+        self._read: list[str] = []
         self._asked: dict[str, list[dict[str, Any]]] = _load_asked(settings.cache_dir)
 
     # Read tier
@@ -254,6 +275,16 @@ class DesignTools:
             try:
                 return parse_quantity(text, unit, bare=unit in ("ohm", "F", "H")).value
             except QuantityError as exc:
+                if what == "value":
+                    # Models put a part number or a description here.
+                    wanted = {"led": "forward voltage", "regulator": "output voltage"}
+                    raise ToolError(
+                        f"E_PART_QUERY: value is a {kind}'s "
+                        f"{wanted.get(kind, 'value')} alone, as "
+                        f"{_VALUE_LIKE[kind]!r}; got {text!r}. A part number goes to "
+                        "action 'lookup' as part; a package, dielectric or rating "
+                        "goes in filters; a colour or a type cannot be searched"
+                    ) from exc
                 raise ToolError(f"E_PART_QUERY: {what}: {exc}") from exc
 
         minimums = {
@@ -454,7 +485,8 @@ class DesignTools:
 
         Args:
             part: A KiCad symbol as ``Library:Name``, whose Datasheet field
-                gives the link, or a part number the parts catalogue lists.
+                gives the link, or a part number, whose link is the parts
+                catalogue's or else the installed symbol's of that name.
             url: The link itself, which wins over ``part``.
 
         Returns:
@@ -479,6 +511,8 @@ class DesignTools:
                 listed = catalogue.lookup(part) if catalogue is not None else None
                 link = listed.datasheet if listed is not None else None
                 found_by = f"the parts catalogue's listing of {part}"
+                if not link:
+                    link, found_by = self._symbol_datasheet(part)
         if not link or not link.lower().startswith(("http://", "https://")):
             raise ToolError(
                 f"E_DATASHEET_NO_LINK: no link to a datasheet for {part or 'that'}"
@@ -493,16 +527,33 @@ class DesignTools:
         out = kept.as_dict()
         out["link_from"] = found_by
         out["next"] = (
-            f"read_datasheet with file {kept.file!r}; cite the maker's document "
-            "number and page for each figure you use"
+            f"read_datasheet with file {kept.file!r} and part (the full number and "
+            "the footprint): it gives the part's own figures, limits and pages, "
+            "ready to be its params"
         )
         return out
+
+    def _symbol_datasheet(self, number: str) -> tuple[str | None, str]:
+        """The link on the installed symbol named for a part number."""
+        index = self._index()
+        for end in range(len(number), max(len(number) - 6, 4), -1):
+            if end < len(number) and (number[end - 1] + number[end]).isdigit():
+                break  # A digit fewer is another chip, not another package.
+            named = number[:end]
+            for found in index.find_symbols(named, limit=3):
+                if found.lib_id.partition(":")[2].upper() != named.upper():
+                    continue
+                symbol = index.symbol(found.lib_id)
+                if symbol is not None and symbol.datasheet not in ("", "~"):
+                    return symbol.datasheet, f"the Datasheet field of {found.lib_id}"
+        return None, ""
 
     def read_datasheet(
         self,
         file: str,
         search: str | None = None,
         pages: list[int] | int | str | None = None,
+        part: str | None = None,
     ) -> dict[str, Any]:
         """Read the limit tables of a datasheet PDF.
 
@@ -513,6 +564,10 @@ class DesignTools:
             pages: Only these pages, from 1; every page if ``None``. One
                 page may be a number, and text such as ``5``, ``5-7``
                 or ``5, 9`` is read too.
+            part: The full part number, then its footprint if the maker
+                sells several packages (``TPS54331DR SOIC-8``). With no
+                search and no pages, the answer is that part's own
+                figures, ready to be its params, instead of every row.
 
         Returns:
             The rows, each with the figures under MIN, TYP and MAX kept
@@ -531,6 +586,8 @@ class DesignTools:
             path = kept / path
         elif not path.resolve().is_relative_to(kept.resolve()):
             path = self._workspace.allowed(file)
+        if part and not search and pages is None:
+            return _part_figures(path, part)
         try:
             rows = read_rows(path, _pages(pages))
         except DatasheetError as exc:
@@ -599,6 +656,7 @@ class DesignTools:
         Raises:
             ToolError: ``E_PART_INVALID`` if a figure or pin role is invalid,
                 names no parameter of a design or has the wrong unit;
+                ``E_PART_CONTRADICTED`` if the kept datasheet gives another;
                 ``E_PART_REVIEWED`` if it would change a figure a person has
                 marked reviewed.
         """
@@ -624,6 +682,7 @@ class DesignTools:
                         f"one of {', '.join(PIN_ROLES)}"
                     )
                 saved_roles[str(pin_key)] = cast("PinRole", role)
+        stated: dict[str, Fact] = {}
         for name, given in facts.items():
             unit = PARAMETERS.get(name, "")
             if name not in PARAMETERS or name == "mpn":
@@ -665,6 +724,18 @@ class DesignTools:
                 )
             if before is None or before.review != "reviewed":
                 saved[name] = fact
+                stated[name] = fact
+        read = prove_facts(mpn, stated, self._workspace.settings.cache_dir)
+        against = [
+            f"{name} {stated[name].value}: {proof.detail} (p.{proof.page})"
+            for name, proof in read.items()
+            if proof.verdict == "wrong"
+        ]
+        if against:
+            raise ToolError(
+                "E_PART_CONTRADICTED: nothing was saved; the kept datasheet says "
+                "otherwise. " + "; ".join(against)
+            )
         try:
             part = Part(
                 mpn=mpn,
@@ -684,6 +755,15 @@ class DesignTools:
                     "limit": fact.limit,
                     "source": fact.source.cite(),
                     "review": fact.review,
+                    **(
+                        {
+                            "datasheet": "proven"
+                            if read[name].verdict == "proven"
+                            else f"unproven: {read[name].detail}"
+                        }
+                        if name in read
+                        else {}
+                    ),
                 }
                 for name, fact in part.facts.items()
             },
@@ -765,6 +845,7 @@ class DesignTools:
 
         grounded = self._grounded(self._design(design))
         _, results = evaluate_requirements(grounded, self._parts)
+        specs = prove(grounded, self._workspace.settings.cache_dir)
         simulators, missing = self._simulators()
         settings = self._workspace.settings
         try:
@@ -776,7 +857,9 @@ class DesignTools:
         except RegistryError:
             registry = None
         report = dataclasses.replace(
-            accuracy_report(grounded.design, results),
+            accuracy_report(
+                grounded.design, results, unproven=[*specs.wrong, *specs.unproven]
+            ),
             simulation=simulation_accuracy(
                 grounded, simulators, missing, store=self._parts, registry=registry
             ),
@@ -1049,6 +1132,7 @@ class DesignTools:
                 for r in tree.regulators
             ],
             "requirements": [_brief(result) for result in results],
+            "not_checked": not_checked(grounded.design, tree),
             "review": _review(grounded),
         }
 
@@ -1101,21 +1185,43 @@ class DesignTools:
         except WriterError as exc:
             findings.append(Finding("L2", "E_CANNOT_DRAW", "error", str(exc)))
         else:
-            findings += [*written.findings, *check_layout(written.drawing)]
+            # Drawn with labels only, to know the design can be drawn at all:
+            # where the texts of this sheet stand says nothing of the wired
+            # sheet the build draws.
+            findings += [f for f in written.findings if f.code != "W_TEXT_NO_SPOT"]
             preview = {
-                "paper": written.paper,
                 "parts": len(parsed.components),
                 "nets": len(parsed.connections),
                 "connected_pins": len(grounded.pins),
                 "note": "nothing was written; KiCad's netlist and rule check "
                 "run when the design is applied",
             }
-        _, results = evaluate_requirements(grounded, self._parts)
+        tree, results = evaluate_requirements(grounded, self._parts)
         planned = _plan(make_report(findings, reached).as_dict(), results, preview)
+        specs = prove(grounded, self._workspace.settings.cache_dir)
+        specs.filled = self._read
+        if specs.wrong:
+            planned["can_apply"] = False
+        unasked = not_checked(grounded.design, tree)
+        if unasked:
+            planned["not_checked"] = unasked
+        # The review is what a plan is for: a fault found only on writing
+        # comes too late to change the design, and one not accepted stops
+        # the write.
+        if planned.get("can_apply") and _unaccepted_faults(grounded):
+            planned["can_apply"] = False
         dropped = self._dropped(parsed)
         if dropped:
             planned["dropped"] = dropped
-        return self._noted({"connectivity": wiring, **planned})
+        return self._noted(
+            {
+                "connectivity": wiring,
+                **planned,
+                **_noticed(grounded),
+                **_proven(specs),
+                **self._changed_part(grounded),
+            }
+        )
 
     def simulate(
         self,
@@ -1751,6 +1857,8 @@ class DesignTools:
         replace_places: bool = False,
         export: bool = True,
         engine: str = "kairo",
+        tries: int = 1,
+        placements: int = 1,
     ) -> dict[str, Any]:
         """Lay out, route, check and save a built project's board.
 
@@ -1764,6 +1872,10 @@ class DesignTools:
                 last call saved.
             export: Write the fab files when nothing blocks fabrication.
             engine: ``kairo`` (the default) or ``freerouting``.
+            tries: How many router configurations to try, 1 to 4, each a
+                whole layout; the best is kept (`kairo.pcb.make.PORTFOLIO`).
+            placements: How many placements to judge by a quick route, 1
+                to 4, before routing the best; more than 1 places afresh.
 
         Returns:
             The summary, the files written and what to do next.
@@ -1798,7 +1910,7 @@ class DesignTools:
         files = session.files if session is not None else Session(path)
         settings = self._workspace.settings
         tools = settings.tools_dir or settings.cache_dir / "tools"
-        places = None if replace_places else kept_places(path)
+        places = None if replace_places or placements > 1 else kept_places(path)
         try:
             made = make_board(
                 chosen,
@@ -1810,6 +1922,8 @@ class DesignTools:
                 effort=effort,
                 places=places,
                 engine=engine,
+                tries=tries,
+                placements=placements,
             )
             summary = summarize(made)
             written = save_board(files, chosen, made)
@@ -1825,7 +1939,7 @@ class DesignTools:
                 _, fab, unsourced = export_fab(
                     files, chosen, self._workspace.kicad(), lcsc_for
                 )
-        except (LayoutError, RoutingError, TransactionError) as exc:
+        except (LayoutError, RoutingError, TransactionError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
         return {
             **summary,
@@ -1857,14 +1971,19 @@ class DesignTools:
             says why; the rest of the review is still given.
         """
         from kairo import design_log
+        from kairo.build import style_of
         from kairo.design_log import DESIGN_LOG, REVIEW_FILE
 
         path, session = self._session(folder, must_exist=True)
         design = session.designs[-1]
         grounded = self._grounded(design)
         _, results = evaluate_requirements(grounded, self._parts)
-        wired_project = path / "wired" / f"{design.design}.kicad_pro"
-        style: Style = "wired" if wired_project.is_file() else "labels"
+        sheet = path / f"{design.design}.kicad_sch"
+        style: Style = (
+            style_of(sheet.read_text(encoding="utf-8"))
+            if sheet.is_file() and not design.sheets
+            else "wired"
+        )
         try:
             # The drawing the build wrote and checked, drawn again for its
             # geometry as the build draws it; the writer gives the same
@@ -1887,8 +2006,7 @@ class DesignTools:
         images: list[Path] = []
         drawing: str | None = None
         try:
-            target = wired_project if wired_project.is_file() else path
-            rendered = self._workspace.render_schematic(str(target))
+            rendered = self._workspace.render_schematic(str(path))
         except ToolError as exc:
             drawing = str(exc)
         else:
@@ -2010,7 +2128,48 @@ class DesignTools:
                 **_noticed(grounded),
                 "attempts": {"made": session.attempts, "limit": MAX_ROUNDS},
             }
-        accuracy = accuracy_report(design, results, self._dropped(design))
+        specs = prove(grounded, self._workspace.settings.cache_dir)
+        specs.filled = self._read
+        if specs.wrong:
+            # A figure or a pinout the part's own datasheet contradicts: every
+            # result that rests on it is false, so there is nothing to build.
+            session.stalled += 1
+            self._save_session(path, session)
+            return {
+                "written": False,
+                "code": "E_SPEC_CONTRADICTED",
+                "message": "Nothing was written. A part is not what the design "
+                "says it is; correct each line under specs.wrong. Only if the user "
+                "says the datasheet does not apply, give that part source "
+                f"{USER_STATED!r}.",
+                **_proven(specs),
+                "attempts": {"made": session.attempts, "limit": MAX_ROUNDS},
+            }
+        faults = _unaccepted_faults(grounded)
+        if faults:
+            # A fault does not work as drawn, whoever drew it, and the
+            # review calls none on a guess: like an unmeetable requirement,
+            # it is fixed before anything is written, or accepted by name.
+            session.stalled += 1
+            self._save_session(path, session)
+            return {
+                "written": False,
+                "code": "E_REVIEW_FAULT",
+                "message": (
+                    "Nothing was written: the review found faults. Fix each in "
+                    "the design, or, only where the circuit is meant so, name "
+                    "it in policy.accepted_faults with the reason."
+                ),
+                "faults": [r.as_dict() for r in faults[:REMARKS_LISTED]],
+                "faults_total": len(faults),
+                "attempts": {"made": session.attempts, "limit": MAX_ROUNDS},
+            }
+        accuracy = accuracy_report(
+            design,
+            results,
+            self._dropped(design),
+            unproven=[*specs.overruled, *specs.unproven],
+        )
         extra = {REPORT_FILE: accuracy.as_markdown()}
         # The log is written once a design gives a reason, and kept up to
         # date after, so a reason dropped by an edit leaves no stale entry.
@@ -2055,12 +2214,41 @@ class DesignTools:
             "verifier": built.report.as_dict(),
             "requirements": [_brief(result) for result in results],
             **_noticed(grounded),
+            **_proven(specs),
+            **self._changed_part(grounded),
             "attempts": {"made": session.attempts, "limit": MAX_ROUNDS},
-            # The same design drawn with wires, for a person to read; the
-            # project's sheet is the one every check is built on.
-            "wired_drawing": next(
-                (str(p) for p in built.wired if p.suffix == ".kicad_sch"), None
-            ),
+        }
+
+    def _changed_part(self, grounded: Grounded) -> dict[str, str]:
+        """Say which chips a design has where one with no symbol was wanted.
+
+        Told that a TPS54331 has no symbol, a model built the design with a
+        TPS5420D and said nothing. Kairo cannot tell whether the user agreed,
+        so it asks for them to be told and refuses nothing.
+        """
+        parts = grounded.design.components
+        numbers = " ".join(
+            f"{part.lib_id} {part.value or ''} {part.params.get('mpn', '')}"
+            for part in parts.values()
+        ).upper()
+        wanted = [
+            number
+            for number in self._workspace.without_symbol
+            if number.upper() not in numbers
+        ]
+        chips = [
+            f"{ref} {part.lib_id.partition(':')[2]}"
+            for ref, part in parts.items()
+            if len(grounded.symbols[ref].pins) > 2
+            and not is_terminal(part.lib_id, part.params)
+        ]
+        if not wanted or not chips:
+            return {}
+        return {
+            "part_changed": f"{', '.join(wanted)} was looked for and has no symbol; "
+            f"this design has {', '.join(chips)}. If one of these stands in for it, "
+            "the user must be told and agree: it is another part, with its own "
+            "datasheet, pins and figures."
         }
 
     def _dropped(self, design: Design) -> list[str]:
@@ -2139,6 +2327,13 @@ class DesignTools:
         # catalogue lists for it, where the design states none.
         # What was saved from a datasheet comes before a listing.
         design, self._remembered = fill_from_store(design, self._parts)
+        self._read = []
+        if not draft:
+            design, self._read = fill_from_sheets(
+                design,
+                lambda lib_id: self._index().symbol(lib_id),
+                self._workspace.settings.cache_dir,
+            )
         self._filled = None
         catalogue = self._catalogue()
         if catalogue is not None:
@@ -2153,6 +2348,12 @@ class DesignTools:
             )
             if written is not None:
                 raise ToolError(f"E_DESIGN_INVALID: {problems}. {TEXT_SHAPE}") from exc
+            if all(e["type"] == "value_error" and not e["loc"] for e in exc.errors()):
+                # Its shape is right, so showing the shape would mislead.
+                raise ToolError(
+                    f"E_DESIGN_INVALID: {problems}. The design's shape is right: "
+                    "correct what this names and send it again"
+                ) from exc
             raise ToolError(
                 f"E_DESIGN_INVALID: {problems}. A design is shaped like "
                 f"{json.dumps(EXAMPLE, separators=(',', ':'))}: nets, components "
@@ -2241,15 +2442,20 @@ def _review(grounded: Grounded) -> dict[str, Any]:
     out: dict[str, Any] = {
         "faults": {
             "total": len(found.faults),
-            "listed": [r.as_dict() for r in found.faults[:REMARKS_LISTED]],
+            "listed": [
+                {**r.as_dict(), **({"accepted": why} if why else {})}
+                for r in found.faults[:REMARKS_LISTED]
+                for why in (_accepted(r, grounded.design),)
+            ],
         },
         "suggestions": {
             "total": len(found.suggestions),
             "listed": [r.as_dict() for r in found.suggestions[:REMARKS_LISTED]],
         },
         "note": (
-            "Neither kind blocks a write. A fault does not work as drawn; a "
-            "suggestion is where a sound design could be done Kairo's way."
+            "A fault does not work as drawn and stops a write unless "
+            "policy.accepted_faults names it with the reason; a suggestion is "
+            "where a sound design could be done Kairo's way, and never blocks."
         ),
     }
     if found.skipped:
@@ -2258,6 +2464,18 @@ def _review(grounded: Grounded) -> dict[str, Any]:
             "were not run: state net roles first"
         )
     return out
+
+
+def _accepted(remark: Remark, design: Design) -> str | None:
+    """The reason a design gives for keeping a fault, by code or code and place."""
+    taken = design.policy.accepted_faults
+    return taken.get(f"{remark.code}:{remark.where}") or taken.get(remark.code)
+
+
+def _unaccepted_faults(grounded: Grounded) -> list[Remark]:
+    """The review's faults the design has not accepted by name."""
+    found = review_design(grounded)
+    return [r for r in found.faults if _accepted(r, grounded.design) is None]
 
 
 def _noticed(grounded: Grounded) -> dict[str, Any]:
@@ -2272,6 +2490,53 @@ def _noticed(grounded: Grounded) -> dict[str, Any]:
     if found["faults"]["total"] or found["suggestions"]["total"]:
         return {"review": found}
     return {}
+
+
+def _part_figures(path: Path, part: str) -> dict[str, Any]:
+    """A part's own figures from its datasheet, as a design takes them."""
+    number, *package = part.split()
+    try:
+        sheet = read_sheet(path)
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"E_DATASHEET_UNREADABLE: {exc}") from exc
+    if not is_about(sheet, number):
+        raise ToolError(
+            f"E_DATASHEET_OTHER_PART: {path.name} is not titled for {number}, or "
+            "does not print that number: give the full orderable number, or fetch "
+            "the part's own datasheet"
+        )
+    # A footprint may be written with its library.
+    found = own_figures(sheet, [number, *(p.rpartition(":")[2] for p in package)])
+    pages = ", ".join(f"p.{n}" for n in sorted({f.page for f in found.values()}))
+    return {
+        "file": path.name,
+        "part": number,
+        "params": {
+            "mpn": number,
+            **{
+                # A whole number as a datasheet writes it: 90degC/W, not 90.0.
+                name: format_quantity(Quantity(figure.value, figure.unit)).replace(
+                    f".0{figure.unit}", figure.unit
+                )
+                for name, figure in found.items()
+            },
+        },
+        "limits": {name: f.limit for name, f in found.items() if f.limit},
+        "source": f"{path.name}, {pages}" if found else path.name,
+        "rows": {
+            name: f"p.{f.page}: {f.shown}" for name, f in found.items() if f.shown
+        },
+        "note": "Only figures that are the part's own beyond doubt. Read any other "
+        "the design needs with search or pages (a package's figure needs the "
+        "footprint in part), and never fill one in from memory."
+        + ("" if found else " None could be told here."),
+    }
+
+
+def _proven(specs: Specs) -> dict[str, Any]:
+    """What is proven of a design's parts, or nothing if none needed it."""
+    shown = specs.as_dict()
+    return {"specs": shown} if shown else {}
 
 
 def _problem(error: Any, written: ReadText | None = None) -> str:

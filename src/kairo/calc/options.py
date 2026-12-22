@@ -20,13 +20,14 @@ later, by ``plan_design`` on the design that is built.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
 from kairo.calc.catalogue import CATALOGUE
 from kairo.calc.engine import calculate
 from kairo.calc.ldo import ldo_thermal
 from kairo.calc.result import CalcResult, Given
+from kairo.defaults import DEFAULT_AMBIENT, DEFAULT_SOURCE
 from kairo.units import Quantity, QuantityError, parse_quantity
 
 #: The topologies compared, each with the parameters a candidate may state.
@@ -148,7 +149,8 @@ class Requirements:
         v_in_max: The highest input voltage, in V.
         v_out: The output voltage, in V, above zero.
         i_out: The most load current, in A.
-        t_ambient: The highest ambient temperature, in degC.
+        t_ambient: The highest ambient temperature, in degC; Kairo's default
+            (`kairo.defaults.DEFAULT_AMBIENT`) where none is stated.
         v_out_tolerance: How far the output may stray, in percent.
         max_ripple: The most output ripple, peak to peak, in V.
         max_noise: The most output noise, in V rms.
@@ -434,7 +436,12 @@ def read_requirements(raw: Mapping[str, Any]) -> Requirements:
         v_in_max=stated("v_in_max", high, "V"),
         v_out=stated("v_out", raw["v_out"], "V"),
         i_out=stated("i_out", raw["i_out"], "A"),
-        t_ambient=optional("t_ambient", "degC"),
+        t_ambient=optional("t_ambient", "degC")
+        or Given(
+            "t_ambient",
+            Quantity(DEFAULT_AMBIENT, "degC"),
+            origin=f"{DEFAULT_SOURCE}: the top of the industrial range",
+        ),
         v_out_tolerance=percent("v_out_tolerance"),
         max_ripple=optional("max_ripple", "V"),
         max_noise=optional("max_noise", "V"),
@@ -620,6 +627,66 @@ def _buck(s: _Sheet) -> None:
     _parts(s, 4, parts)
 
 
+def _boost_peak_over_input(s: _Sheet, efficiency: Given) -> tuple[Figure, Figure]:
+    """A boost's inductor ripple and peak switch current where the peak is greatest.
+
+    SLVA372D (equations 1, 2 and 4) takes them at the lowest input, where
+    the output current's share, Iout / (1 - D), is greatest. The ripple,
+    Vin * D / (fsw * L) with D = 1 - Vin * efficiency / Vout, is greatest
+    at Vin = Vout / (2 * efficiency) instead, so with a light load the
+    peak can be greatest there or at the highest input. Each of those
+    inputs within the range is worked out and the greatest peak kept.
+    """
+    req = s.req
+    low, high = req.v_in_min, req.v_in_max
+    points = [low]
+    if high.number > low.number:
+        points.append(high)
+    crest = req.v_out.number / (2.0 * efficiency.number)
+    if low.number < crest < high.number:
+        points.append(Given("v_in", Quantity(crest, "V"), "where the ripple peaks"))
+    best: tuple[Figure, Figure] | None = None
+    for v_in in points:
+        at = f"v_in {_show(v_in.value)}"
+        duty = _catalogue(
+            "boost_duty_cycle",
+            {"v_in": v_in, "efficiency": efficiency, "v_out": req.v_out},
+            at,
+        )
+        if duty.value is None:
+            continue
+        ripple = _catalogue(
+            "boost_inductor_ripple",
+            {"v_in": v_in, "duty": _as_given("duty", duty), **_given(s, "f_sw", "l")},
+            at,
+        )
+        if ripple.value is None:
+            continue
+        peak = _catalogue(
+            "boost_peak_switch_current",
+            {
+                "ripple": _as_given("ripple", ripple),
+                "i_out": req.i_out,
+                "duty": _as_given("duty", duty),
+            },
+            at,
+        )
+        if peak.value is None:
+            continue
+        if (
+            best is None
+            or best[1].value is None
+            or peak.value.value > best[1].value.value
+        ):
+            best = (ripple, peak)
+    if best is None:
+        return (
+            _unverified("boost_inductor_ripple"),
+            _unverified("boost_peak_switch_current"),
+        )
+    return best
+
+
 def _boost(s: _Sheet) -> None:
     req = s.req
     parts = (
@@ -649,25 +716,9 @@ def _boost(s: _Sheet) -> None:
         s.figures["duty_cycle"] = duty
         _duty_limit(s)
         if s.need("f_sw", "l", ask=s.param("i_limit") is not None):
-            ripple = _catalogue(
-                "boost_inductor_ripple",
-                {
-                    "v_in": low,
-                    "duty": _as_given("duty", duty),
-                    **_given(s, "f_sw", "l"),
-                },
-                at_low,
-            )
+            ripple, peak = _boost_peak_over_input(s, efficiency)
             s.figures["ripple_current"] = ripple
-            s.figures["peak_switch_current"] = _catalogue(
-                "boost_peak_switch_current",
-                {
-                    "ripple": _as_given("ripple", ripple),
-                    "i_out": req.i_out,
-                    "duty": _as_given("duty", duty),
-                },
-                at_low,
-            )
+            s.figures["peak_switch_current"] = peak
             _current_limit(s)
         else:
             s.figures["peak_switch_current"] = _unverified("boost_peak_switch_current")
@@ -922,6 +973,13 @@ def _switcher_power(s: _Sheet) -> Given | None:
 
 
 def _junction_limit(s: _Sheet) -> None:
+    ambient = s.req.t_ambient
+    figure = s.figures["junction_temperature"]
+    if ambient is not None and ambient.origin.startswith(DEFAULT_SOURCE):
+        said = f"at {ambient.number:g} degC, Kairo's default ambient; state t_ambient"
+        s.figures["junction_temperature"] = replace(
+            figure, note=f"{figure.note}; {said}" if figure.note else said
+        )
     limit = s.param("t_j_max")
     if limit is None:
         s.ask("t_j_max")

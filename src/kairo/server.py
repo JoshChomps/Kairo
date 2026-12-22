@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -58,6 +58,7 @@ from kairo.kicad.transaction import BACKUP_FOLDER
 from kairo.library import (
     Library,
     LibraryIndex,
+    SymbolSummary,
     install_variables,
     read_library_table,
 )
@@ -245,7 +246,8 @@ TOOL_DOCS: dict[str, ToolDoc] = {
             "action; kind+value or queries for find; part (a number or a "
             "Mouser/DigiKey/LCSC/JLCPCB link) for lookup; "
             "part/url for fetch; "
-            "file for read_datasheet; record for save."
+            "file for read_datasheet, with part (number + footprint) for that "
+            "part's params; record for save."
         ),
         limits=(
             "20 parts/call (25 queries/batch), 40 datasheet rows/call; never "
@@ -338,7 +340,9 @@ TOOL_DOCS: dict[str, ToolDoc] = {
             "or built via design."
         ),
         limits=(
-            "Takes minutes (~6 for 250 parts); keeps places unless replace_places=true."
+            "Takes minutes (~6 for 250 parts); keeps places unless "
+            "replace_places=true; tries=2..4 routes that many ways, keeps the best; "
+            "placements=2..4 places afresh that many ways, keeps the best."
         ),
         not_for="Hand-routed boards or designs without board specs.",
         tier="write",
@@ -380,6 +384,8 @@ class Workspace:
         self._erc: dict[Path, tuple[object, ErcResult]] = {}
         self._index: LibraryIndex | None = index
         self._index_notes: list[str] = []
+        #: Part numbers searched for in this run that have no symbol here.
+        self.without_symbol: list[str] = []
 
     def close(self) -> None:
         """Close any library index connection opened for this workspace."""
@@ -555,7 +561,26 @@ class Workspace:
             index = self._library()
             found = index.find_symbols(query, limit=_limit(limit))
             near: list[str] = []
-            if not found:
+            number = "" if found else _part_number(query)
+            if number:
+                # Parts that share only the other words of the search are no
+                # help, and one of them would be drawn in this one's place.
+                near = [_NO_SYMBOL.format(number)]
+                for stem in (number, *_shorter(number)):
+                    found = index.find_symbols(stem, limit=limit)
+                    if not any(_names(s, stem) for s in found):
+                        found = []
+                        continue
+                    near = [
+                        f"Nothing has {query!r} in full. These have {stem!r}; a "
+                        "number's ending is often its package, so compare the pin "
+                        "count and the pins with the datasheet's own."
+                    ]
+                    break
+                else:
+                    if number not in self.without_symbol:
+                        self.without_symbol.append(number)
+            elif not found:
                 found, near = _nearest(
                     lambda words: index.find_symbols(words, limit=limit), query
                 )
@@ -1326,6 +1351,19 @@ def build_server(settings: Settings) -> MCPServer:
                         res = {"ref": str(item["ref"]), **res}
                     results.append(res)
                 return {"count": len(results), "results": results}
+            number = _part_number(value or "") or _part_number(part or "")
+            if number:
+                # Told that a number belongs to lookup, a small model put the
+                # next number here too. What it wants is plain, so it is given.
+                found = design_tools.lookup_part(number)
+                return {
+                    **found,
+                    "notes": [
+                        f"{number} is a part number, so this is lookup's answer: "
+                        "find searches by kind and value.",
+                        *found["notes"],
+                    ],
+                }
             return design_tools.find_part(
                 _require(kind, "kind", action),
                 _require(value, "value", action),
@@ -1338,7 +1376,7 @@ def build_server(settings: Settings) -> MCPServer:
             return design_tools.fetch_datasheet(part=part, url=url)
         if action == "read_datasheet":
             return design_tools.read_datasheet(
-                _require(file, "file", action), search=search, pages=pages
+                _require(file, "file", action), search=search, pages=pages, part=part
             )
         if settings.tier == "read":
             raise ToolError(
@@ -1550,6 +1588,8 @@ def build_server(settings: Settings) -> MCPServer:
         replace_places: bool = False,
         export: bool = True,
         engine: str = "kairo",
+        tries: int = 1,
+        placements: int = 1,
     ) -> dict[str, Any]:
         return design_tools.make_board(
             folder,
@@ -1559,6 +1599,8 @@ def build_server(settings: Settings) -> MCPServer:
             replace_places=replace_places,
             export=export,
             engine=engine,
+            tries=tries,
+            placements=placements,
         )
 
     tools: dict[str, Callable[..., dict[str, Any]]] = {
@@ -1946,6 +1988,62 @@ def _page(
         f"{key}_pages": pages,
         key: items[(page - 1) * size : page * size],
     }
+
+
+#: A part number: TPS54331DR, or a type that starts with a digit or two, such
+#: as 2N3904 or 74HC595, which no quantity (100nF) is written like.
+_NUMBER = re.compile(
+    r"(?=(?:.*\d){3})(?:[A-Z][A-Z0-9./-]{4,}|\d{1,2}[A-Z]{1,3}\d{3,}[A-Z0-9./-]*)",
+    re.I,
+)
+#: The endings of a part number that name its package, grade or reel.
+_ENDINGS = (re.compile(r"[-/]?[A-Z]+\d?$", re.I), re.compile(r"[-/][^-/]*$"))
+#: What looks like a part number and is a package or a chip size.
+_PACKAGE_WORD = re.compile(
+    r"(?:TO|SOT|SOD|SC|DO|DIP|SOP?|SOIC|T?SSOP|MSOP|V?QFN|DFN|[TL]QFP|BGA)-?\d.*"
+    r"|(?:R|C|L|D|LED)?(?:0201|0402|0603|0805|1206|1210|1812|2010|2512)",
+    re.I,
+)
+_NO_SYMBOL = (
+    "KiCad's libraries here have no symbol for {0}. "
+    "Never draw {0} with another part's symbol, and never change the part "
+    "yourself: its pins and figures differ. Tell the user. They can add the "
+    "maker's symbol in KiCad (Preferences, Manage Symbol Libraries) and restart "
+    "Kairo, or choose a part that has one."
+)
+
+
+def _part_number(query: str) -> str:
+    """The one word of a search that is a part number, or nothing."""
+    words = [
+        w
+        for w in query.rpartition(":")[2].split()
+        if _NUMBER.fullmatch(w) and not _PACKAGE_WORD.fullmatch(w)
+    ]
+    return words[0] if len(words) == 1 else ""
+
+
+def _shorter(number: str) -> Iterator[str]:
+    """A part number with its endings taken off one by one, the longest first."""
+    logic = re.sub(r"^[A-Z]{2,3}(?=74[A-Z])", "", number, flags=re.I)
+    if logic != number:  # KiCad has SN74LVC1G08 as 74LVC1G08.
+        yield logic
+        number = logic
+    while True:
+        for ending in _ENDINGS:
+            number, cut = ending.subn("", number, count=1)
+            if cut:
+                break
+        else:
+            return
+        if not _NUMBER.fullmatch(number):
+            return
+        yield number
+
+
+def _names(symbol: SymbolSummary, number: str) -> bool:
+    """Whether a symbol's own name or description has the number."""
+    return number.upper() in f"{symbol.lib_id} {symbol.description}".upper()
 
 
 def _nearest[T](

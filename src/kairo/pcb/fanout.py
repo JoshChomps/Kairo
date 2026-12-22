@@ -27,12 +27,13 @@ A pad with no clear side is left to the router, and counted.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from kairo.pcb.board_writer import Track, Via
 from kairo.pcb.geometry import point_box, segment_box
 from kairo.pcb.place import Outline, placed_pads
+from kairo.pcb.stages import Groundwork, Prelaid, PreRoute
 
 Rect = tuple[float, float, float, float]
 #: How far past a pad's end its escape corridor runs, in mm.
@@ -70,6 +71,7 @@ def fan_out(
     fixed: Sequence[Via] = (),
     keepouts: Sequence[Rect] = (),
     gap: Callable[[str, str], float] | None = None,
+    skip: Collection[tuple[str, str]] = (),
 ) -> Fanout:
     """Vias and tracks that join each surface pad of a plane's net to the plane.
 
@@ -90,6 +92,8 @@ def fan_out(
         gap: The clearance between two nets by KiCad's names, in place of
             ``clearances`` (`kairo.pcb.specctra.net_gaps`: a pair's own,
             such as the voltage between them).
+        skip: Pads to leave as they are, as reference and number: a ball
+            grid array's, given a dog-bone already (`kairo.pcb.escape`).
 
     Returns:
         The tracks and vias, and the pads left to the router.
@@ -115,7 +119,7 @@ def fan_out(
     tracks: list[Track] = []
     vias: list[Via] = []
     left: list[str] = []
-    done: set[tuple[str, str]] = set()
+    done: set[tuple[str, str]] = set(skip)
     for ref, number, net, rect, layer in pads:
         if net not in planes or layer == "all" or (ref, number) in done:
             continue
@@ -252,3 +256,28 @@ def _clear(
         >= 2 * radius + (between(net, other) if other != net else 0.0)
         for ox, oy, other in taken
     )
+
+
+def _fanout_stage(work: Groundwork, laid: Prelaid) -> Prelaid:
+    """The fanout as a stage before routing (`kairo.pcb.stages`).
+
+    Pads an earlier stage joined (a ball grid array's) are left as they
+    are; the board's via is used, and every via keeps clear of those laid.
+    """
+    found = fan_out(
+        work.outlines,
+        work.places,
+        work.pad_nets,
+        work.planes,
+        work.bounds,
+        gap=work.gap,
+        fixed=laid.vias,
+        keepouts=work.keepouts,
+        via=work.via,
+        skip=laid.done,
+    )
+    return Prelaid(tuple(found.tracks), tuple(found.vias), left=tuple(found.left))
+
+
+#: A via beside each surface pad of every net that has a plane.
+FANOUT = PreRoute("fanout", _fanout_stage)

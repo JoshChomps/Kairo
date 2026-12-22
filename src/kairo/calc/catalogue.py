@@ -70,7 +70,14 @@ def problem(
         The first reason found, or ``None`` if the whole box is in range.
     """
     for name in calc.inputs:
-        if name in low and low[name] <= 0 and name not in _MAY_BE_ZERO:
+        if name not in low or name in _MAY_BE_NEGATIVE:
+            continue
+        if name in _MAY_BE_ZERO:
+            if low[name] < 0:
+                # A formula's directions hold from zero up: below it a
+                # rising input can lower a result that is even in it.
+                return f"{name} must not be below zero"
+        elif low[name] <= 0:
             return f"{name} must be above zero"
     for greater, smaller in calc.above:
         if greater in low and smaller in high and low[greater] <= high[smaller]:
@@ -81,9 +88,12 @@ def problem(
     return None
 
 
-# Inputs that need not be above zero: a gain at zero frequency, a
-# regulator with no quiescent current counted, an ambient below freezing.
-_MAY_BE_ZERO = frozenset({"f", "i_q", "t_ambient", "temperature", "i_adj", "voltage"})
+# Inputs that may be zero but not below it: a gain at zero frequency, a
+# regulator with no quiescent current counted, no adjust-pin current,
+# switches in parallel sharing their current evenly.
+_MAY_BE_ZERO = frozenset({"f", "i_q", "i_adj", "voltage", "imbalance"})
+# Inputs that may take any sign: an ambient below freezing.
+_MAY_BE_NEGATIVE = frozenset({"t_ambient", "temperature"})
 
 
 def _divider(v: Mapping[str, Any]) -> Any:
@@ -1038,7 +1048,12 @@ CATALOGUE: dict[str, Calculation] = {
             spacing_formula("B2"),
             {"voltage": "rising"},
             _SPACING,
-            _SPACING_NOTES,
+            (
+                *_SPACING_NOTES,
+                "conductors only: a component lead or termination on the same "
+                "copper is held to column A6, which asks more below 31 V and "
+                "from 101 V to 150 V; Kairo's board rules keep the larger",
+            ),
         ),
         Calculation(
             "parallel_switch_loss",

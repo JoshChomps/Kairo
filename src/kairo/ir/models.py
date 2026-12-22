@@ -54,6 +54,7 @@ PARAMETERS: dict[str, str | None] = {
     "i_q": "A",
     "theta_ja": "degC/W",
     "t_j_max": "degC",
+    "t_a_max": "degC",
     "esr": "ohm",
     "esr_min": "ohm",
     "esr_max": "ohm",
@@ -559,14 +560,14 @@ class MaxJunctionTemp(_Strict):
     Attributes:
         type: ``max_junction_temp``.
         component: The part.
-        ambient: The ambient temperature to assume.
-        limit: The highest junction temperature allowed.
+        ambient: Else policy.ambient or Kairo's default.
+        limit: Else the part's t_j_max.
     """
 
     type: Literal["max_junction_temp"]
     component: str
-    ambient: Celsius
-    limit: Celsius
+    ambient: Celsius | None = None
+    limit: Celsius | None = None
 
 
 class MaxComponentPower(_Strict):
@@ -848,10 +849,12 @@ class Policy(_Strict):
             default margins, by kind: ``resistor``, ``capacitor``,
             ``inductor``, ``supply``, ``forward_voltage``,
             ``regulator_output``.
-        theta_ja_margin: How far above a datasheet's typical (JEDEC board)
-            theta_JA to reckon, for example ``20%``; with none, a junction
-            temperature cannot be proven.
+        theta_ja_margin: How far above a datasheet's typical theta_JA to
+            reckon, such as ``20%``; with none a junction cannot be proven.
         prototype: A first board: the review asks for rail test points.
+        ambient: Highest ambient; else Kairo's default.
+        accepted_faults: Faults kept on purpose, CODE or CODE:place to the
+            reason.
     """
 
     margins: Literal["default", "stated"] = "default"
@@ -860,6 +863,8 @@ class Policy(_Strict):
     )
     theta_ja_margin: Percent | None = None
     prototype: bool = False
+    ambient: Celsius | None = None
+    accepted_faults: dict[str, str] = Field(default_factory=dict[str, str])
 
     @model_validator(mode="after")
     def _bounded_margins(self) -> Policy:
@@ -870,6 +875,9 @@ class Policy(_Strict):
                 )
         if self.theta_ja_margin is not None and self.theta_ja_margin.value < 0:
             raise ValueError("theta_ja_margin cannot be negative")
+        for code, reason in self.accepted_faults.items():
+            if not reason.strip():
+                raise ValueError(f"accepted_faults[{code!r}] needs its reason")
         return self
 
 
@@ -1190,7 +1198,10 @@ class Design(_Strict):
                 problems.append(backwards)
                 continue
             if net not in self.nets:
-                problems.append(f"connections names net {net!r}, which nets does not")
+                problems.append(
+                    f"connections names net {net!r}, which nets does not: add it "
+                    'to nets, with {"role": "signal"} unless it is a supply'
+                )
             for pin in pins:
                 ref, _ = split_pin(pin, self.components)
                 if ref not in self.components:

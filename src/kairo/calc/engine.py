@@ -9,6 +9,7 @@ input. A missing input makes the whole result ``unverified``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -153,6 +154,9 @@ def check_limit(
     if result.value is None:
         return "unverified"
     nominal = result.value.value
+    if math.isnan(nominal) or math.isnan(limit):
+        # Every comparison with NaN is false, which would read as met.
+        return "unverified"
     if (nominal > limit) if kind == "at most" else (nominal < limit):
         return "fail"
     if result.case is None:

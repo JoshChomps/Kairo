@@ -17,7 +17,9 @@ is in docs/research.md):
   piece not yet joined. A net whose copper is already one piece is left
   alone.
 - Clean-up: each routed run is straightened to the fewest octilinear
-  segments the obstacles allow.
+  segments the obstacles allow, then the finished copper is redrawn with
+  the fewest and gentlest corners that keep every clearance by exact
+  distance (`smooth`).
 
 Clearance is held on the grid by growing every other net's copper by the
 pair's clearance (the larger of the two classes', as KiCad's DRC keeps

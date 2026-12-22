@@ -165,15 +165,12 @@ def _by_voltage(
         for other, d, _, theirs in split[k + 1 :]:
             if not ranges or not theirs:
                 continue
-            his = [r[1] for r in ranges]
-            los = [r[0] for r in ranges]
-            their_his = [r[1] for r in theirs]
-            their_los = [r[0] for r in theirs]
+            # Two nets need not sit at the same end of their ranges at
+            # once: one may be at its highest while the other is at its
+            # lowest, so the most between them is highest less lowest.
             volts_apart = max(
-                max(his) - min(their_his),
-                max(their_his) - min(his),
-                max(los) - min(their_los),
-                max(their_los) - min(los),
+                max(r[1] for r in ranges) - min(r[0] for r in theirs),
+                max(r[1] for r in theirs) - min(r[0] for r in ranges),
                 0.0,
             )
             need = board_spacing(volts_apart, column) if volts_apart > 0 else 0.0

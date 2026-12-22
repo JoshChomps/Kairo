@@ -174,6 +174,9 @@ class Zone:
         min_width: The narrowest copper it leaves, in mm.
         solid: Pads of its net joined solid rather than by thermal spokes,
             as a high-current pour wants.
+        local: A pour over a small area only, such as a regulator's heat
+            copper: never a plane, even alone on its layer
+            (`kairo.pcb.stages.plane_layers`).
     """
 
     net: str
@@ -183,6 +186,7 @@ class Zone:
     clearance: float = 0.5
     min_width: float = 0.25
     solid: bool = False
+    local: bool = False
 
 
 def write_board(

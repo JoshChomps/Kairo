@@ -267,6 +267,14 @@ REMEDIES: dict[str, Remedy] = {
     "E_DATASHEET_NO_LINK": Remedy(
         "Give the maker's link to the datasheet as url, or ask the user for it."
     ),
+    "E_DATASHEET_OTHER_PART": Remedy(
+        "Give the full order number, or fetch that part's own datasheet; never "
+        "take another part's figures."
+    ),
+    "E_PART_CONTRADICTED": Remedy(
+        "Correct each figure to the datasheet's, as the error gives it. If the "
+        "datasheet is wrong, ask the user."
+    ),
     "E_DATASHEET_LINK": Remedy(
         "Give an http or https link to the maker's own datasheet."
     ),

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from kairo.ir import split_pin
 from kairo.library.grounding import Grounded
-from kairo.library.kinds import DIODES, PASSIVES
+from kairo.library.kinds import DIODES, PASSIVES, is_led, passive_kind
 from kairo.library.reader import Pin
 from kairo.library.resolve import PinError, pin_label, resolve_pin
 from kairo.units import QuantityError, parse_quantity
@@ -33,6 +33,8 @@ _POLARIZED_CAPACITORS = frozenset(
         "Device:C_Polarized_Small_US",
     }
 )
+
+_LED_SYMBOLS = frozenset({"Device:LED", "Device:LED_Small"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +92,14 @@ def check_structure(
                         )
                     )
                 continue
-            if key in open_by_design or pin.electrical_type == "no_connect":
+            if pin.electrical_type == "no_connect":
+                continue
+            if key in open_by_design:
+                # Listing a pin as open is the designer's word, but not for
+                # a pin the part cannot work without.
+                listed = _listed_open(ref, pin, name)
+                if listed is not None:
+                    findings.append(listed)
                 continue
             findings.append(_open_pin(ref, pin, name))
 
@@ -221,7 +230,15 @@ def _rail_shorts(grounded: Grounded) -> list[Finding]:
                         f"give {ref} a non-zero resistance or remove the short",
                     )
                 )
-        elif part.lib_id in DIODES and "LED" not in part.lib_id:
+        elif part.lib_id in DIODES or is_led(part.lib_id, part.params):
+            # A design names its own symbols, so an LED here is meant to
+            # light. A drawn board may use that symbol for a protection
+            # diode, so for one of those the review only suggests.
+            lit = is_led(part.lib_id, part.params)
+            if part.lib_id in _LED_SYMBOLS and not lit:
+                continue  # Its stated kind says it is something else.
+            if lit and part.quantity("v_f") is not None:
+                continue  # The review's own fault, which a design may accept.
             sides = by_part.get(ref, {})
             if sides.keys() != {"A", "K"}:
                 continue
@@ -235,9 +252,19 @@ def _rail_shorts(grounded: Grounded) -> list[Finding]:
                         "E_RAIL_SHORTED_TO_GROUND",
                         "error",
                         f"{ref} is forward-biased directly across {rail} and "
-                        f"{gnd}, shorting the supply",
+                        f"{gnd}, "
+                        + (
+                            "with nothing in series to set its current"
+                            if lit
+                            else "shorting the supply"
+                        ),
                         Where(ref, "A", rail),
-                        f"reverse {ref} if it is a clamp, or put a current-"
+                        f"wire {rail} to a resistor, the resistor to {ref}.A on a "
+                        f"net of their own, and {ref}.K to {gnd}; if {ref} has its "
+                        "own resistor, or is a protection diode, state that as its "
+                        "kind"
+                        if lit
+                        else f"reverse {ref} if it is a clamp, or put a current-"
                         "limiting resistance in series",
                     )
                 )
@@ -476,6 +503,39 @@ def _reversed_diodes(grounded: Grounded) -> list[Finding]:
     return findings
 
 
+def _listed_open(ref: str, pin: Pin, name: str) -> Finding | None:
+    """A pin listed under no_connect that the part needs: its supply, or an input.
+
+    A power input left open leaves the part unpowered or unreferenced, so
+    it is an error. An input left open floats unless the part pulls it
+    inside, which only its datasheet says, so it is a warning.
+    """
+    kind = pin.electrical_type
+    if kind == "power_in":
+        return Finding(
+            "L2",
+            "E_POWER_PIN_NO_CONNECT",
+            "error",
+            f"{ref} pin {name} (power_in) is listed under no_connect; a supply "
+            "or ground pin cannot be left open",
+            Where(ref, name),
+            f"connect {ref}.{name} to its power or ground net, and remove it "
+            "from no_connect",
+        )
+    if kind == "input":
+        return Finding(
+            "L2",
+            "W_INPUT_NO_CONNECT",
+            "warning",
+            f"{ref} pin {name} (input) is listed under no_connect, so it floats "
+            "unless the part pulls it inside",
+            Where(ref, name),
+            f"tie {ref}.{name} to a defined level, or confirm from the datasheet "
+            "that it may be left open",
+        )
+    return None
+
+
 def _open_pin(ref: str, pin: Pin, name: str) -> Finding:
     kind = pin.electrical_type
     if kind == "power_in":
@@ -540,7 +600,12 @@ def _decoupling(grounded: Grounded, rules: StructureRules) -> list[Finding]:
     # The nets each capacitor joins.
     joined: dict[str, set[str]] = {}
     for pin in grounded.pins:
-        if pin.ref.rstrip("0123456789").upper() in rules.capacitor_prefixes:
+        # By its symbol as well: a model names them CIN and COUT.
+        part = design.components[pin.ref]
+        kind = passive_kind(part.lib_id, part.params)
+        if (kind is not None and kind[0] == "C") or pin.ref.rstrip(
+            "0123456789"
+        ).upper() in rules.capacitor_prefixes:
             joined.setdefault(pin.ref, set()).add(pin.net)
     decoupled = {
         net for nets in joined.values() if nets & grounds for net in nets - grounds

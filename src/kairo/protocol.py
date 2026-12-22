@@ -31,16 +31,16 @@ _CLOSING = (
 _BRIEF: dict[str, tuple[str, ...]] = {
     "read": (
         "Say what is asked, and ask the user for every figure it leaves out. "
-        "Never choose one yourself.",
+        "Never choose or recall one yourself.",
         "For an existing schematic: project (list, summary, read, trace_net); "
         "pins only from library (symbol_pins).",
         "This server only reads: checking needs --tier propose, building --tier write.",
         "project (action 'open') to show a project in KiCad.",
     ),
     "propose": (
-        "Say what is asked, as requirements; ask the user for every figure "
+        "Say what is asked, as requirements; ask the user for each figure "
         "left out (supply tolerance, load current, ambient, datasheet "
-        "values). Never choose one yourself: Kairo reports it unverified.",
+        "values). Never choose or recall one: Kairo reports it unverified.",
         "An existing schematic: project (list, summary, read); a drawn one: "
         "analyze (check_schematic) with the user's stated facts.",
         "If several topologies fit: calc (compare_options) with each "
@@ -54,7 +54,7 @@ _BRIEF: dict[str, tuple[str, ...]] = {
         "fetch_datasheet, read_datasheet for a chip with page); library "
         "(find_footprint) only for a board.",
         "analyze (plan) in full, even one you expect to fail; fix what it "
-        "rejects; never loosen a requirement.",
+        "rejects and each review fault; never loosen a requirement.",
         "analyze (simulate) where behaviour in time or frequency matters.",
         "This server checks and does not write: give the checked design; "
         "building needs --tier write.",
@@ -62,9 +62,9 @@ _BRIEF: dict[str, tuple[str, ...]] = {
         "unverified result.",
     ),
     "write": (
-        "Say what is asked, as requirements; ask the user for every figure "
+        "Say what is asked, as requirements; ask the user for each figure "
         "left out (supply tolerance, load current, ambient, datasheet "
-        "values). Never choose one yourself: Kairo reports it unverified.",
+        "values). Never choose or recall one: Kairo reports it unverified.",
         "An existing schematic: project (list, summary, read); a drawn one: "
         "analyze (check_schematic) with stated facts, then schematic "
         "(set_value, edit).",
@@ -79,7 +79,7 @@ _BRIEF: dict[str, tuple[str, ...]] = {
         "fetch_datasheet, read_datasheet for a chip with page); library "
         "(find_footprint) only for a board.",
         "analyze (plan) in full, even one you expect to fail; fix what it "
-        "rejects; never loosen a requirement.",
+        "rejects and each review fault; never loosen a requirement.",
         "analyze (simulate) where behaviour in time or frequency matters.",
         "design (apply to build, edit to change); when a tool says stop, stop.",
         "design (review); fix what reads wrong. A board: library (schema "
@@ -96,7 +96,7 @@ _ASK = (
     "choosing a part. List what the request "
     "leaves out that a design needs (a supply's voltage and tolerance, a "
     "load's current, an ambient temperature, a part's datasheet values) "
-    "and ask the user for each. Never choose one yourself: a value you "
+    "and ask the user for each. Never choose or recall one yourself: a value you "
     "cannot get is left out, and Kairo will report the result that needs "
     "it as unverified."
 )
@@ -149,8 +149,9 @@ _PLAN = (
     "Call analyze (action 'plan') with the design and its requirements, "
     "even one you expect to fail: its requirement results are the worst "
     "case to show, worked from every part's figures, which a calc on "
-    "numbers the request quotes is not. Fix what it rejects and call it "
-    "again. A requirement that fails means the design does not meet what "
+    "numbers the request quotes is not. Fix what it rejects and every fault "
+    "its review names, answer each suggestion, and call it again. A "
+    "requirement that fails means the design does not meet what "
     "was asked: change the design, or tell the user it cannot be met and "
     "show that arithmetic. Do not loosen a requirement to make it pass."
 )

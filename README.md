@@ -26,12 +26,17 @@ electronics without making numbers up:
   DigiKey, LCSC or JLCPCB link: the installed symbol and footprint that fit
   it and, with your own Mouser or DigiKey keys, live stock, price and
   lifecycle. An LCSC code that names a different part than the drawing's
-  part number is caught. Datasheets are fetched and their limit tables read.
+  part number is caught.
+- **Parts checked against their datasheets.** A design's figures and pins are
+  read back from the part's own datasheet: proven, with the page; wrong,
+  which stops the build; or flagged as unproven, with the reason.
 - **Boards.** Placement by block and edge, pours, Kairo's own router, and
   KiCad's DRC against net classes and voltage spacing, with fab files.
-- **A review.** Faults and suggestions, each with its source: rails with no
-  decoupling, switches bypassed by a body diode, floating inputs, crossed
-  UARTs; field wiring with no ESD clamp or idle pull, signals between
+- **A review, with the plan and again once built.** Faults and suggestions,
+  each with its source: rails with no decoupling, switches bypassed by a
+  body diode, floating inputs, crossed UARTs, USB-C ports with no CC
+  resistors, two chips at one I2C address, feedback dividers that miss
+  their rail; field wiring with no ESD clamp or idle pull, signals between
   supply domains with no pull, supply inlets with no reverse-polarity
   protection; pins back-powered while their own supply is off, TVS
   stand-off below the net's highest voltage, and logic levels that do not

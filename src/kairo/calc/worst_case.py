@@ -25,6 +25,7 @@ search found no failure but nothing proves there is none.
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -173,6 +174,9 @@ def judge(
         otherwise ``unverified``.
     """
     reached = case.maximum if kind == "at most" else case.minimum
+    if math.isnan(reached) or math.isnan(limit):
+        # Every comparison with NaN is false, which would read as met.
+        return "unverified"
     broken = reached > limit if kind == "at most" else reached < limit
     if broken:
         return "fail"

@@ -13,7 +13,7 @@ draws.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -231,6 +231,10 @@ def pin_text_boxes(
     taken from KiCad's code (see `_UPPER`); the one case not seen, names
     hidden at offset zero, is given both sides.
 
+    The widths are KiCad's own font's. A text set in another font
+    (`pin_text_faces` names them) gets the same box, which may be too
+    small or too large.
+
     Args:
         symbol: The symbol as the schematic embeds it.
         placement: Where it is placed.
@@ -239,6 +243,63 @@ def pin_text_boxes(
 
     Returns:
         Each drawn text and its box on the sheet.
+    """
+    found: list[tuple[str, Box]] = []
+    for drawn in _drawn_pin_texts(symbol, unit, body_style):
+        x, y, angle = drawn.at
+        cos, sin = _AXES[int(angle) % 360]
+        tip = to_sheet(placement, x, y)
+        body = to_sheet(placement, x + cos * drawn.reach, y + sin * drawn.reach)
+        found.append(
+            (drawn.text, _along_pin(tip, body, drawn.text, drawn.size, drawn.side))
+        )
+    return found
+
+
+def pin_text_faces(symbol: SList, unit: int = 1, body_style: int = 1) -> set[str]:
+    """The fonts named by the pin texts KiCad draws for a symbol.
+
+    A text with no ``face`` in its font is drawn in KiCad's own font,
+    which is the only one `kairo.text_placement.kicad_text` has measured.
+    Any face named is reported, whatever it is called: Kairo has no
+    widths for it, and reading them from the font files would depend on
+    which fonts the machine has.
+
+    Args:
+        symbol: The symbol as the schematic embeds it.
+        unit: The unit drawn.
+        body_style: The body style drawn.
+
+    Returns:
+        Each face named by a drawn pin name or number; empty when every
+        one is in KiCad's own font.
+    """
+    return {
+        drawn.face
+        for drawn in _drawn_pin_texts(symbol, unit, body_style)
+        if drawn.face is not None
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _DrawnPinText:
+    """A pin's number or name as KiCad draws it, in library coordinates."""
+
+    text: str
+    size: float
+    face: str | None
+    side: tuple[float, float]
+    at: tuple[float, float, float]
+    reach: float
+
+
+def _drawn_pin_texts(
+    symbol: SList, unit: int, body_style: int
+) -> Iterator[_DrawnPinText]:
+    """Every pin number and outside pin name drawn for one unit and style.
+
+    The rules for which texts are drawn, and on which side, are the ones
+    `pin_text_boxes` describes.
     """
     names = symbol.first("pin_names")
     offset = 0.508
@@ -249,7 +310,6 @@ def pin_text_boxes(
         names_shown = not _hidden(names)
     numbers = symbol.first("pin_numbers")
     numbers_shown = numbers is None or not _hidden(numbers)
-    found: list[tuple[str, Box]] = []
     for child in symbol.lists("symbol"):
         name = child.items[1]
         style = _UNIT_STYLE.search(name.value) if isinstance(name, Atom) else None
@@ -266,27 +326,22 @@ def pin_text_boxes(
                 continue
             x, y, angle = (float(v) for v in at.values()[:3])
             reach = float(length.values()[0])
-            cos, sin = _AXES[int(angle) % 360]
-            tip = to_sheet(placement, x, y)
-            body = to_sheet(placement, x + cos * reach, y + sin * reach)
-            texts: list[tuple[str, float, tuple[float, float]]] = []
+            texts: list[tuple[tuple[str, float, str | None], tuple[float, float]]] = []
             if numbers_shown:
-                number, size = _pin_text(pin, "number")
+                number = _pin_text(pin, "number")
                 if offset > 0:
                     sides = [_UPPER]
                 elif names_shown:
                     sides = [_LOWER]
                 else:
                     sides = [_UPPER, _LOWER]
-                texts += [(number, size, side) for side in sides]
+                texts += [(number, side) for side in sides]
             if names_shown and offset == 0:
-                text, size = _pin_text(pin, "name")
-                texts.append((text, size, _UPPER))
-            for text, size, side in texts:
+                texts.append((_pin_text(pin, "name"), _UPPER))
+            for (text, size, face), side in texts:
                 if text in ("", "~"):
                     continue
-                found.append((text, _along_pin(tip, body, text, size, side)))
-    return found
+                yield _DrawnPinText(text, size, face, side, (x, y, angle), reach)
 
 
 def _along_pin(
@@ -312,16 +367,18 @@ def _along_pin(
     )
 
 
-def _pin_text(pin: SList, head: str) -> tuple[str, float]:
-    """A pin's number or name and its text size."""
+def _pin_text(pin: SList, head: str) -> tuple[str, float, str | None]:
+    """A pin's number or name, its text size, and the font face it names."""
     node = pin.first(head)
     if node is None:
-        return "", DEFAULT_SIZE
+        return "", DEFAULT_SIZE, None
     effects = node.first("effects")
     font = effects.first("font") if effects is not None else None
     size = font.first("size") if font is not None else None
+    face = font.first("face") if font is not None else None
     height = float(size.values()[0]) if size is not None else DEFAULT_SIZE
-    return node.values()[0], height
+    named = face.values()[0] if face is not None and face.values() else None
+    return node.values()[0], height, named
 
 
 def _hidden(node: SList) -> bool:

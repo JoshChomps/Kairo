@@ -39,17 +39,20 @@ from kairo.pcb.assemble import parts_from_netlist
 from kairo.pcb.board_writer import (
     OUNCE,
     BoardError,
-    PlacedPart,
     Stackup,
     Track,
     Via,
     Zone,
     write_board,
 )
-from kairo.pcb.fanout import Fanout, fan_out
+from kairo.pcb.decouple import DECOUPLE
+from kairo.pcb.escape import ESCAPE
+from kairo.pcb.fanout import FANOUT
 from kairo.pcb.geometry import Point, Rect, point_segment, segment_segment
+from kairo.pcb.heat import heat_copper
 from kairo.pcb.place import (
     Item,
+    Outline,
     PlacementError,
     place,
     placed_pads,
@@ -70,6 +73,14 @@ from kairo.pcb.rules import (
 )
 from kairo.pcb.silk import labels, local
 from kairo.pcb.specctra import NetClass, keepout_polygons, net_gaps
+from kairo.pcb.stages import (
+    Groundwork,
+    Prelaid,
+    PreRoute,
+    Router,
+    plane_layers,
+    prelay,
+)
 from kairo.pcb.zones import (
     filled_islands,
     island_stitches,
@@ -80,20 +91,11 @@ from kairo.pcb.zones import (
 from kairo.process import run_process
 from kairo.units import Quantity
 
-#: A router: from the placed parts, the board's outline, its pours and its
-#: layers, the tracks and vias that join the rest.
-Router = Callable[
-    [
-        Sequence[PlacedPart],
-        Sequence[tuple[float, float]],
-        Sequence[Zone],
-        Stackup,
-        Sequence[Via],
-        Sequence[Track],
-        Sequence[NetClass],
-    ],
-    tuple[list[Track], list[Via]],
-]
+#: The stages that lay fixed copper before routing, in order: a ball grid
+#: array's escape first, then each decoupler's track to its pin, then the
+#: fanout, which leaves alone the pads those joined. A rule for fixed
+#: copper is added here (`kairo.pcb.stages`).
+PRE_ROUTE: tuple[PreRoute, ...] = (ESCAPE, DECOUPLE, FANOUT)
 #: Room kept around a power part's courtyard, in mm: its pours and their
 #: stitching vias run between it and its neighbours.
 POWER_MARGIN = 1.5
@@ -124,6 +126,16 @@ class Laid:
         project: The project file with the board's classes and rules, as
             the DRC read it; empty if the board states none.
         fanned_out: Pads of a plane's net the fanout found no room beside.
+        escaped: Each ball grid array's fanout (`kairo.pcb.escape`): the
+            rows each layer escapes by the BGA arithmetic, the layers it
+            needs, the widest via a dog-bone allows, and how many balls
+            left on the surface, took a via, or were left to the router.
+        fill: How much of the board the parts span (`board_fill`).
+        heat: The heat copper laid on regulators' tabs (`kairo.pcb.heat`),
+            each as its net, layer and size.
+        prelaid: Each stage before routing (`kairo.pcb.stages`), by name:
+            its own report and how many tracks and vias it laid and pads
+            it left to the router.
         placement: How near each local part sits to the IC pin it serves
             (`kairo.pcb.place.placement_report`).
         narrowed: The nets of a class wider than the narrowest drawn
@@ -151,6 +163,12 @@ class Laid:
     report: dict[str, object] = field(default_factory=dict[str, object])
     project: str = ""
     fanned_out: list[str] = field(default_factory=list[str])
+    escaped: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    prelaid: dict[str, dict[str, Any]] = field(
+        default_factory=dict[str, dict[str, Any]]
+    )
+    heat: list[str] = field(default_factory=list[str])
+    fill: dict[str, Any] = field(default_factory=dict[str, Any])
     placement: dict[str, object] = field(default_factory=dict[str, object])
     narrowed: dict[str, dict[str, float]] = field(
         default_factory=dict[str, dict[str, float]]
@@ -189,6 +207,8 @@ def lay_out_board(
     rejoin: Router | None = None,
     guide: Callable[[str, Sequence[str], Sequence[Track], bool], Router] | None = None,
     mend: Callable[[Collection[str]], Router] | None = None,
+    stages: Sequence[PreRoute] = PRE_ROUTE,
+    salt: int = 0,
 ) -> Laid:
     """Place a built project's parts, pour its power nets and have KiCad judge it.
 
@@ -214,6 +234,10 @@ def lay_out_board(
             router's tracks round it are taken up, its net routed, and
             theirs joined again (`take_up`); kept where fewer connections
             are left.
+        stages: The stages that lay fixed copper before routing
+            (`kairo.pcb.stages`), in order.
+        salt: Which placement to make when none is given
+            (`kairo.pcb.place.place`).
 
     Returns:
         The filled board and KiCad's verdict.
@@ -228,7 +252,7 @@ def lay_out_board(
     netlist = netlist_of(cli, root)
     width, height = board.width.value, board.height.value
     if places is None:
-        places = _place(design, netlist, index, effort)
+        places = _place(design, netlist, index, effort, salt)
     ox, oy = ORIGIN
     stackup = Stackup(
         board.copper_layers, board.outer_oz, board.inner_oz, board.thickness.value
@@ -240,6 +264,19 @@ def lay_out_board(
         for c in netlist.components
         if c.footprint and c.ref in places
     }
+    # Copper on each linear regulator's tab, before anything is routed: the
+    # router routes over it, and KiCad fills it around what is routed.
+    edge = board.clearance.value
+    heat = heat_copper(
+        design,
+        outlines,
+        places,
+        _pad_nets(netlist),
+        zones,
+        (ox + edge, oy + edge, ox + width - edge, oy + height - edge),
+        edge,
+    )
+    zones = [*zones, *heat]
     marks = labels(outlines, places, (ox, oy, ox + width, oy + height))
     parts = [
         replace(
@@ -274,10 +311,13 @@ def lay_out_board(
         )
         for _, c in keepout_polygons(index, parts)
     ]
-    fanned = _fan_out(design, netlist, index, places, zones, stitched, gap, keepouts)
-    fixed_vias = [*stitched, *fanned.vias]
+    work = _groundwork(
+        design, netlist, index, places, zones, gap, keepouts, classes, stackup
+    )
+    before, each = prelay(stages, work, Prelaid(vias=tuple(stitched)))
+    fixed_vias = list(before.vias)
     vias = [*vias, *fixed_vias]
-    tracks = [*tracks, *fanned.tracks]
+    tracks = [*tracks, *before.tracks]
     # The router's own copper, which it may neck; the fanout's via stubs
     # are drawn narrow on purpose.
     drawn: list[Track] = []
@@ -292,7 +332,7 @@ def lay_out_board(
     # still measured.
     paired = _paired(design, net_names) if guide is not None else []
     first = _pairs_first(first, paired)
-    held = list(fanned.tracks)
+    held = list(before.tracks)
     leads = {lead for lead, _ in paired}
     for net, layers, follows in first:
         assert guide is not None
@@ -339,8 +379,9 @@ def lay_out_board(
             raise LayoutError(str(exc)) from exc
 
     laid = judge(design, project, written(tracks, vias), cli, dict(places), net_names)
+    planes = plane_layers(zones)
     shared_nets = sorted(
-        {z.net for z in zones if len({y.net for y in zones if y.layer == z.layer}) > 1}
+        {z.net for z in zones if not z.local and z.layer not in planes}
     )
     if shared_nets and laid.unconnected:
         poured = sorted({z.layer for z in zones if z.net in shared_nets})
@@ -433,7 +474,25 @@ def lay_out_board(
                 break
     return replace(
         laid,
-        fanned_out=fanned.left,
+        fanned_out=list(each[FANOUT.name].left) if FANOUT.name in each else [],
+        escaped=list(each[ESCAPE.name].report.get("arrays", []))
+        if ESCAPE.name in each
+        else [],
+        fill=board_fill(outlines, places, width, height, board.clearance.value),
+        heat=[
+            f"{z.net} on {z.layer}, {z.outline[1][0] - z.outline[0][0]:.1f} x "
+            f"{z.outline[2][1] - z.outline[1][1]:.1f} mm"
+            for z in heat
+        ],
+        prelaid={
+            name: {
+                **own.report,
+                "tracks": len(own.tracks),
+                "vias": len(own.vias),
+                "left": len(own.left),
+            }
+            for name, own in each.items()
+        },
         placement=_placement(design, netlist, index, places),
         narrowed=narrowed(drawn, classes),
         current=current_checks(narrowed(drawn, classes), design),
@@ -726,7 +785,11 @@ def block_check(
 
 
 def _place(
-    design: Design, netlist: Netlist, index: LibraryIndex, effort: float
+    design: Design,
+    netlist: Netlist,
+    index: LibraryIndex,
+    effort: float,
+    salt: int = 0,
 ) -> dict[str, tuple[float, float, float]]:
     board = design.board
     assert board is not None
@@ -740,6 +803,7 @@ def _place(
             clearance=board.clearance.value,
             weights=weights,
             effort=effort,
+            salt=salt,
         )
     except PlacementError as exc:
         raise LayoutError(str(exc)) from exc
@@ -911,6 +975,50 @@ def _pad_nets(netlist: Netlist) -> dict[str, dict[str, str]]:
     return pads
 
 
+def board_fill(
+    outlines: Mapping[str, Outline],
+    places: Mapping[str, tuple[float, float, float]],
+    width: float,
+    height: float,
+    edge: float,
+) -> dict[str, Any]:
+    """How much of the board the placed parts span, and the board that holds them.
+
+    Args:
+        outlines: Each placed part's outline, by reference.
+        places: Each part's x, y and turn.
+        width: The board's width, in mm.
+        height: The board's height, in mm.
+        edge: The board's edge clearance, in mm.
+
+    Returns:
+        ``span_mm`` (the box round every courtyard), ``board_mm``,
+        ``span_share`` (that box's area over the board's, in percent) and
+        ``smallest_mm`` (the span plus the edge clearance each side,
+        rounded up to whole millimetres); empty with no parts.
+    """
+    boxes: list[tuple[float, float, float, float]] = []
+    for ref, outline in outlines.items():
+        if ref not in places:
+            continue
+        x, y, turn = places[ref]
+        left, top, right, bottom = turned(outline.courtyard, turn)
+        boxes.append((x + left, y + top, x + right, y + bottom))
+    if not boxes:
+        return {}
+    span_w = max(b[2] for b in boxes) - min(b[0] for b in boxes)
+    span_h = max(b[3] for b in boxes) - min(b[1] for b in boxes)
+    return {
+        "span_mm": [round(span_w, 1), round(span_h, 1)],
+        "board_mm": [round(width, 1), round(height, 1)],
+        "span_share": round(100.0 * span_w * span_h / (width * height), 1),
+        "smallest_mm": [
+            math.ceil(span_w + 2 * edge),
+            math.ceil(span_h + 2 * edge),
+        ],
+    }
+
+
 def _placement(
     design: Design,
     netlist: Netlist,
@@ -934,48 +1042,51 @@ def _placement(
     return placement_report(items, places, _weights(design, netlist))
 
 
-def _fan_out(
+def _groundwork(
     design: Design,
     netlist: Netlist,
     index: LibraryIndex,
     places: Mapping[str, tuple[float, float, float]],
     zones: Sequence[Zone],
-    fixed: Sequence[Via],
     gap: Callable[[str, str], float],
     keepouts: Sequence[tuple[float, float, float, float]],
-) -> Fanout:
-    """A via beside each surface pad of every net that has a plane."""
+    classes: Sequence[NetClass],
+    stackup: Stackup,
+) -> Groundwork:
+    """What every stage before routing reads (`kairo.pcb.stages`).
+
+    A plane is a layer whose pours are all one net's. The bounds keep the
+    board's edge clearance; the via is the Default class's, or KiCad's own
+    Default via when the design states none.
+    """
     board = design.board
     assert board is not None
-    per_layer: dict[str, set[str]] = {}
-    for zone in zones:
-        per_layer.setdefault(zone.layer, set()).add(zone.net)
-    planes = [next(iter(nets)) for nets in per_layer.values() if len(nets) == 1]
-    outlines = {
-        c.ref: read_outline(index, c.footprint)
-        for c in netlist.components
-        if c.footprint and c.ref in places
-    }
-    pad_nets = _pad_nets(netlist)
+    planes = plane_layers(zones)
+    edge = board.clearance.value
     ox, oy = ORIGIN
-    bounds = (
-        ox + board.clearance.value,
-        oy + board.clearance.value,
-        ox + board.width.value - board.clearance.value,
-        oy + board.height.value - board.clearance.value,
-    )
-    # KiCad's own Default via when the design states none.
-    via = via_of(board)
-    return fan_out(
-        outlines,
-        places,
-        pad_nets,
-        planes,
-        bounds,
+    return Groundwork(
+        design=design,
+        outlines={
+            c.ref: read_outline(index, c.footprint)
+            for c in netlist.components
+            if c.footprint and c.ref in places
+        },
+        places=places,
+        pad_nets=_pad_nets(netlist),
+        planes=tuple(dict.fromkeys(planes.values())),
+        plane_layers=frozenset(planes),
+        bounds=(
+            ox + edge,
+            oy + edge,
+            ox + board.width.value - edge,
+            oy + board.height.value - edge,
+        ),
+        stackup=stackup,
+        classes=classes,
         gap=gap,
-        fixed=fixed,
+        via=via_of(board) or (0.6, 0.3),
+        clearance=edge,
         keepouts=keepouts,
-        via=via or (0.6, 0.3),
     )
 
 

@@ -18,11 +18,13 @@ user is consulted.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import hashlib
 import json
 import os
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
@@ -78,8 +80,16 @@ from kairo.parts.catalogue import (
 from kairo.parts.distributors import Distributors, lifecycle_of, same_number
 from kairo.parts.evidence import is_about, own_figures, read_sheet
 from kairo.parts.fill import Filled, Remembered, fill, fill_from_store
-from kairo.parts.library_match import generic, match
+from kairo.parts.library_match import generic, match, without_symbol
 from kairo.parts.links import LinkedPart, LinkError, is_link, read_link
+from kairo.parts.owned import FILE_NAME as OWNED_FILE
+from kairo.parts.owned import (
+    OwnedError,
+    OwnedList,
+    OwnedParts,
+    looked_up,
+    read_list,
+)
 from kairo.parts.proving import Specs, fill_from_sheets, prove, prove_facts
 from kairo.units import Quantity, QuantityError, format_quantity, parse_quantity
 from kairo.verify.checklist import FOR_THE_MODEL, checklist
@@ -121,6 +131,10 @@ _VALUE_LIKE = {
     "led": "2.1V",
     "regulator": "3.3V",
 }
+#: What a listing says for buying a part, left out for one already owned.
+_TO_BUY = frozenset({"stock", "basic_part"})
+#: Rows of a person's own parts, and rows to put right, shown in one answer.
+OWNED_ROWS = 25
 #: Rows of a datasheet shown in one answer.
 DATASHEET_ROWS = 40
 #: The most faults, and the most suggestions, one review lists.
@@ -179,6 +193,7 @@ class DesignTools:
         self._parts = parts or PartStore(
             settings.parts_dir or settings.cache_dir / PARTS_FOLDER
         )
+        self._owned = OwnedParts(settings.cache_dir / OWNED_FILE)
         self._sessions: dict[Path, DesignSession] = {}
         self._edits: dict[Path, Session] = {}
         self._simulations = 0
@@ -228,26 +243,15 @@ class DesignTools:
 
         Returns:
             The parts, basic parts first and then by stock, with how many
-            matched in all and the day the listings were read.
+            matched in all and the day the listings were read. Parts the
+            user already has come first, under ``owned``, with how many.
 
         Raises:
             ToolError: ``E_CATALOGUE_UNAVAILABLE`` if no catalogue is on
-                this computer; ``E_PART_QUERY`` if the kind, the value or
-                a figure is not understood.
+                this computer and the user has no such part;
+                ``E_PART_QUERY`` if the kind, the value or a figure is not
+                understood.
         """
-        catalogue = self._catalogue()
-        if catalogue is None:
-            raise ToolError(
-                "E_CATALOGUE_UNAVAILABLE: no parts catalogue is on this computer, "
-                "so parts (action 'find') fails the same way for every part. "
-                "The design does "
-                "not need it: give each part its kind and the value the request "
-                "states, and Kairo checks it with its default margins. In the "
-                "report, tell the user a catalogue can be built with: python -m "
-                "kairo.parts.catalogue fetch FOLDER, then python -m "
-                "kairo.parts.catalogue build FOLDER/cache.sqlite3 "
-                f"{self._workspace.settings.cache_dir / FILE_NAME}"
-            )
         units = {
             "resistor": "ohm",
             "capacitor": "F",
@@ -297,26 +301,93 @@ class DesignTools:
             )
             if text is not None
         }
+        wanted = read(value, units[kind], "value")
+        size = None if package is None else str(package)
+        widest = read(tolerance, "%", "tolerance") if tolerance else None
+        catalogue = self._catalogue()
+        owned: list[dict[str, Any]] = []
+        owned_notes: list[str] = []
         try:
-            found, total = catalogue.find(
-                cast("Any", kind),
-                read(value, units[kind], "value"),
-                package=None if package is None else str(package),
-                tolerance=read(tolerance, "%", "tolerance") if tolerance else None,
-                minimums=minimums,
-                dielectric=dielectric,
-                topology=topology,
-                v_in=read(v_in, "V", "v_in") if v_in else None,
-                limit=limit,
+            held = self._owned.codes()
+            if kind in ("resistor", "capacitor", "inductor"):
+                owned = self._owned.described(
+                    kind,
+                    wanted,
+                    package=size,
+                    tolerance=widest,
+                    minimums=minimums,
+                    dielectric=dielectric,
+                )
+        except OwnedError as exc:
+            held = {}
+            owned_notes.append(f"The user's own parts were not looked at: {exc}")
+        if catalogue is None and not owned:
+            raise ToolError(
+                "E_CATALOGUE_UNAVAILABLE: no parts catalogue is on this computer, "
+                "so parts (action 'find') fails the same way for every part. "
+                "The design does "
+                "not need it: give each part its kind and the value the request "
+                "states, and Kairo checks it with its default margins. In the "
+                "report, tell the user a catalogue can be built with: python -m "
+                "kairo.parts.catalogue fetch FOLDER, then python -m "
+                "kairo.parts.catalogue build FOLDER/cache.sqlite3 "
+                f"{self._workspace.settings.cache_dir / FILE_NAME}"
             )
-        except CatalogueError as exc:
-            raise ToolError(f"E_PART_QUERY: {exc}") from exc
+        found: list[CataloguePart] = []
+        total = 0
+        if catalogue is not None:
+
+            def search(among: set[int] | None) -> tuple[list[CataloguePart], int]:
+                return catalogue.find(
+                    cast("Any", kind),
+                    wanted,
+                    package=size,
+                    tolerance=widest,
+                    minimums=minimums,
+                    dielectric=dielectric,
+                    topology=topology,
+                    v_in=read(v_in, "V", "v_in") if v_in else None,
+                    among=among,
+                    # Enough that parts to buy are still listed when the
+                    # first ones found are the user's own.
+                    limit=limit * 2,
+                )
+
+            try:
+                found, total = search(None)
+                mine = search(set(held))[0] if held else []
+            except CatalogueError as exc:
+                raise ToolError(f"E_PART_QUERY: {exc}") from exc
+            # What a distributor has in stock says nothing about these.
+            owned = [
+                {
+                    **{k: v for k, v in _listed(p).items() if k not in _TO_BUY},
+                    "held": held[p.lcsc],
+                }
+                for p in mine
+            ] + owned
+            # By the maker's number: the catalogue lists some parts twice.
+            found = [
+                p
+                for p in found
+                if not held
+                or all(h["quantity"] == 0 for h in self._owned.holding(p.mpn))
+            ][:limit]
+        if owned:
+            owned_notes.append(
+                "The parts under owned are the user's own: use one that meets the "
+                "need before a part they would have to buy, and say so. A list "
+                "says how many there were when it was read. A figure under "
+                "not_stated is not in their list: ask, or check the part."
+            )
         return {
+            **({"owned": owned[:limit]} if owned else {}),
             "matched": total,
             "listed": len(found),
-            "read_on": catalogue.date,
+            "read_on": catalogue.date if catalogue is not None else None,
             "parts": [_listed(part) for part in found],
             "notes": [
+                *owned_notes,
                 "A distributor's listing, not the datasheet. Stock is as of the "
                 "day the listings were read.",
                 *(
@@ -335,11 +406,174 @@ class DesignTools:
                         "Nothing matched: widen the tolerance, drop the package or "
                         "the ratings, or the snapshot may not hold such a part."
                     ]
-                    if not found
+                    if not found and not owned
                     else []
                 ),
             ],
         }
+
+    def import_parts(self, file: str) -> dict[str, Any]:
+        """Read the user's own list of parts and keep it.
+
+        Args:
+            file: A CSV or tab-separated file under an allowed root. A list
+                read before from a file of the same name is replaced.
+
+        Returns:
+            How its columns were read, how many rows were understood and
+            how far, and the rows to put right, each with the reason.
+
+        Raises:
+            ToolError: ``E_PATH_NOT_ALLOWED``; ``E_LIST_UNREADABLE`` if the
+                file has no headings that name parts, or is no such file.
+        """
+        path = self._workspace.allowed(file)
+        notes: list[str] = []
+        try:
+            read = read_list(path)
+        except OwnedError as exc:
+            raise ToolError(f"E_LIST_UNREADABLE: {exc}") from exc
+        catalogue = self._catalogue()
+        parts = read.parts
+        if catalogue is not None:
+            parts = [looked_up(part, catalogue) for part in parts]
+        else:
+            notes.append(
+                "No parts catalogue is on this computer, so no row was checked "
+                "against one: build it with python -m kairo.parts.catalogue, "
+                "then import the list again."
+            )
+        try:
+            before = self._owned.put(
+                OwnedList(
+                    name=path.stem,
+                    file=str(path),
+                    read_on=datetime.date.today().isoformat(),
+                    parts=tuple(parts),
+                )
+            )
+        except OwnedError as exc:
+            raise ToolError(f"E_LIST_UNREADABLE: {exc}") from exc
+        wrong = [part for part in parts if part.state == "flagged"]
+        counts = Counter(part.state for part in parts)
+        out: dict[str, Any] = {
+            "list": path.stem,
+            "columns_read_as": read.columns,
+            "columns_not_used": read.ignored[:20],
+            "parts": len(parts),
+            "in_catalogue": counts["listed"],
+            "read_from_the_row": counts["described"],
+            "number_only": counts["named"],
+            "to_put_right": len(wrong),
+        }
+        chips = sorted({p.mpn for p in parts if p.state == "named" and not p.kind})
+        if chips:
+            try:
+                index = self._index()
+                undrawn = without_symbol(index, chips)
+            except ToolError as exc:
+                notes.append(f"KiCad's symbols were not looked at: {exc}")
+            else:
+                out["with_a_kicad_symbol"] = len(chips) - len(undrawn)
+                if undrawn:
+                    out["no_kicad_symbol"] = undrawn[:OWNED_ROWS]
+                    notes.append(
+                        f"Parts with no KiCad symbol named like them: {len(undrawn)}. "
+                        "A design cannot use one until its maker's symbol "
+                        "is added in KiCad's global libraries."
+                    )
+        if wrong:
+            out["rows_to_put_right"] = [
+                {"row": part.row, "part": part.name, "why": part.why}
+                for part in wrong[:OWNED_ROWS]
+            ]
+            notes.append(
+                "Rows to put right are never offered. Give them to the user as "
+                "they are; do not correct one by guessing."
+            )
+        if counts["named"]:
+            notes.append(
+                "A number_only part is one the catalogue does not hold, as most "
+                "chips are: parts 'owned' finds it, 'lookup' gives its KiCad "
+                "symbol, and its figures come from its datasheet."
+            )
+        if read.passed_over:
+            notes.append(f"Rows that name no part, such as totals: {read.passed_over}.")
+        if "quantity" not in read.columns:
+            notes.append("No quantity column was found, so no amounts are known.")
+        if before is not None:
+            notes.append(
+                f"This replaced the list {path.stem!r} read on {before.read_on} "
+                f"({len(before.parts)} parts)."
+            )
+        out["notes"] = notes
+        return out
+
+    def owned_parts(self, search: str | None = None) -> dict[str, Any]:
+        """The user's own parts, or those whose row holds some words.
+
+        Args:
+            search: Words to look for in a row's number, maker, description,
+                package, kind and place; every row if left out.
+
+        Returns:
+            The lists kept and the rows found, at most `OWNED_ROWS`.
+
+        Raises:
+            ToolError: ``E_LIST_UNREADABLE`` if the kept lists are damaged.
+        """
+        try:
+            lists = self._owned.lists()
+            found = self._owned.search(search or "")
+        except OwnedError as exc:
+            raise ToolError(f"E_LIST_UNREADABLE: {exc}") from exc
+        out: dict[str, Any] = {
+            "lists": [
+                {
+                    "list": one.name,
+                    "file": one.file,
+                    "read_on": one.read_on,
+                    "parts": len(one.parts),
+                }
+                for one in lists
+            ],
+            "matched": len(found),
+            "parts": found[:OWNED_ROWS],
+        }
+        notes: list[str] = []
+        if not lists:
+            notes.append(
+                "No list of the user's own parts has been read. parts 'import' "
+                "reads one: a CSV file with a heading row."
+            )
+        elif len(found) > OWNED_ROWS:
+            notes.append(f"{len(found) - OWNED_ROWS} more: narrow the search.")
+        out["notes"] = notes
+        return out
+
+    def forget_owned(self, name: str) -> dict[str, Any]:
+        """Drop one of the user's lists; the user's own file is not touched.
+
+        Args:
+            name: The list's name.
+
+        Returns:
+            The name and the lists left.
+
+        Raises:
+            ToolError: ``E_LIST_UNKNOWN`` if there is none of that name.
+        """
+        try:
+            gone = self._owned.forget(name)
+            left = [one.name for one in self._owned.lists()]
+        except OwnedError as exc:
+            raise ToolError(f"E_LIST_UNREADABLE: {exc}") from exc
+        if not gone:
+            raise ToolError(
+                f"E_LIST_UNKNOWN: no list is named {name!r}; the lists are "
+                f"{', '.join(left) or 'none'}"
+            )
+        return {"forgotten": name, "lists": left}
 
     def distributors_set_up(self) -> dict[str, Any]:
         """Which distributors Kairo can ask, and what would set up the rest."""
@@ -448,6 +682,13 @@ class DesignTools:
         links += [o.datasheet for a in answers for o in a.offers if o.datasheet]
         out["datasheet"] = links[0] if links else None
         out["facts_kept"] = self._parts.get(mpn) is not None
+        try:
+            held = self._owned.holding(mpn)
+        except OwnedError as exc:
+            held = []
+            notes.append(f"The user's own parts were not looked at: {exc}")
+        if held:
+            out["owned"] = held
         stocked = {o.source for a in answers for o in a.offers if (o.stock or 0) > 0}
         if listed is not None and listed.stock > 0:
             stocked.add("jlcpcb")

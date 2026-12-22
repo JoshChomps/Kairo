@@ -136,6 +136,8 @@ _PARTS = (
     "Then each part's figures. For a resistor, capacitor, inductor or LED, "
     "choose a real part with parts (action 'find') and give its number as "
     "params.mpn: its tolerance and ratings then come from the catalogue. "
+    "What it lists under owned the user already has: prefer it where it "
+    "meets the need. parts (action 'owned') searches their chips. "
     "parts (action 'find', kind 'regulator') also finds regulators, for "
     "choosing only. For a chip, fetch its datasheet with parts (action "
     "'fetch_datasheet', give its symbol), read its limits with parts (action "

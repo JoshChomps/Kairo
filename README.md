@@ -27,6 +27,9 @@ electronics without making numbers up:
   it and, with your own Mouser or DigiKey keys, live stock, price and
   lifecycle. An LCSC code that names a different part than the drawing's
   part number is caught.
+- **Your own parts first.** Import a CSV of what you have, a stock sheet or
+  a distributor's order: each row is matched or flagged with the reason, and
+  Kairo offers your parts before ones to buy.
 - **Parts checked against their datasheets.** A design's figures and pins are
   read back from the part's own datasheet: proven, with the page; wrong,
   which stops the build; or flagged as unproven, with the reason.

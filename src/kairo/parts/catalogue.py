@@ -49,7 +49,7 @@ import sys
 import urllib.error
 import urllib.request
 import zlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -706,6 +706,7 @@ class Catalogue:
         dielectric: str | None = None,
         topology: str | None = None,
         v_in: float | None = None,
+        among: Collection[int] | None = None,
         limit: int = 10,
     ) -> tuple[list[CataloguePart], int]:
         """Find parts of one value that meet what is asked.
@@ -730,6 +731,7 @@ class Catalogue:
                 where the listing gives one, and on the right side
                 of the output for its topology, by the listed
                 dropout for a linear one.
+            among: Only parts with these LCSC numbers; any if ``None``.
             limit: The most parts to return.
 
         Returns:
@@ -780,6 +782,10 @@ class Catalogue:
                 raise CatalogueError(f"{name} is not a rating the catalogue holds")
             clauses.append(f"{name} >= ?")
             values.append(least)
+        if among is not None:
+            # Whole numbers, so they are safe in the text; a long list of
+            # them would pass SQLite's limit on values.
+            clauses.append(f"lcsc in ({', '.join(str(int(n)) for n in among)})")
         where = " and ".join(clauses)
         total = self._db.execute(
             f"select count(*) from parts where {where}", values

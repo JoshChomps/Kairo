@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from collections.abc import Collection
 from typing import Any
 
 from kairo.ir.kinds import kinds
@@ -255,6 +256,39 @@ def _allowed(index: LibraryIndex, lib_id: str, limit: int) -> list[dict[str, Any
 
 def _plain(text: str) -> str:
     return re.sub(r"[^0-9A-Z]", "", text.upper())
+
+
+def without_symbol(index: LibraryIndex, numbers: Collection[str]) -> list[str]:
+    """The part numbers no installed symbol is named like.
+
+    The rule is `match`'s, over every symbol name at once: a list of a few
+    hundred chips searched one by one takes the better part of a minute.
+
+    Args:
+        index: The library index.
+        numbers: The makers' part numbers.
+
+    Returns:
+        Those with no symbol, in the order given.
+    """
+    # Names that agree share their first characters, by `_agrees`.
+    names: dict[str, set[str]] = {}
+    for library in index.symbol_libraries():
+        for raw in index.symbol_names(library):
+            name = _plain(raw)
+            names.setdefault(name[:SHORTEST_STEM], set()).add(name)
+
+    def drawn(wanted: str) -> bool:
+        near = names.get(wanted[:SHORTEST_STEM], ())
+        return len(wanted) >= SHORTEST_STEM and any(_agrees(n, wanted) for n in near)
+
+    out: list[str] = []
+    for number in numbers:
+        wanted = _plain(number)
+        logic = _LOGIC.fullmatch(wanted)
+        if not drawn(wanted) and not (logic and drawn(logic.group(1))):
+            out.append(number)
+    return out
 
 
 def _agrees(name: str, number: str) -> bool:

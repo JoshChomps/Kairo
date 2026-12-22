@@ -151,6 +151,11 @@ REMEDIES: dict[str, Remedy] = {
         "Correct the figure the error names, giving each as an object with "
         "value and the datasheet page."
     ),
+    "E_LIST_UNREADABLE": Remedy(
+        "Tell the user what the error says about their parts list, and go on "
+        "without it; do not type the list in yourself."
+    ),
+    "E_LIST_UNKNOWN": Remedy("Give one of the list names the error gives."),
     "E_SIM_REQUEST_INVALID": Remedy(
         "Correct the simulation request as the error says; library (action "
         "'schema', part 'simulate') gives the exact shape."

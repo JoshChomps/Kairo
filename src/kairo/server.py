@@ -240,14 +240,16 @@ TOOL_DOCS: dict[str, ToolDoc] = {
         what=(
             "Real parts: find (catalogue, with KiCad symbol/footprint), lookup "
             "(one part: listing, KiCad match, stock, price, lifecycle), "
-            "fetch_datasheet, read_datasheet, save (propose+ tier)."
+            "fetch_datasheet, read_datasheet, owned (parts the user has); "
+            "propose+ tier: save, import (the user's CSV parts list)."
         ),
         needs=(
             "action; kind+value or queries for find; part (a number or a "
             "Mouser/DigiKey/LCSC/JLCPCB link) for lookup; "
             "part/url for fetch; "
             "file for read_datasheet, with part (number + footprint) for that "
-            "part's params; record for save."
+            "part's params; search for owned; file for import (or record "
+            "{forget: list}); record for save."
         ),
         limits=(
             "20 parts/call (25 queries/batch), 40 datasheet rows/call; never "
@@ -1378,10 +1380,17 @@ def build_server(settings: Settings) -> MCPServer:
             return design_tools.read_datasheet(
                 _require(file, "file", action), search=search, pages=pages, part=part
             )
+        if action == "owned":
+            return design_tools.owned_parts(search)
         if settings.tier == "read":
             raise ToolError(
-                "E_TIER_DENIED: parts action 'save' requires --tier propose or write."
+                f"E_TIER_DENIED: parts action {action!r} requires --tier propose or "
+                "write."
             )
+        if action == "import":
+            if file is None and record is not None and set(record) == {"forget"}:
+                return design_tools.forget_owned(str(record["forget"]))
+            return design_tools.import_parts(_require(file, "file", action))
         raw = _require(record, "record", action)
         needed = ("mpn", "manufacturer", "document", "revision")
         missing = [k for k in needed if k not in raw]
@@ -1406,7 +1415,7 @@ def build_server(settings: Settings) -> MCPServer:
         )
 
     def parts_read_tool(
-        action: Literal["find", "lookup", "fetch_datasheet", "read_datasheet"],
+        action: Literal["find", "lookup", "fetch_datasheet", "read_datasheet", "owned"],
         kind: str | None = None,
         value: str | None = None,
         filters: dict[str, Any] | None = None,
@@ -1434,7 +1443,15 @@ def build_server(settings: Settings) -> MCPServer:
         )
 
     def parts_propose_tool(
-        action: Literal["find", "lookup", "fetch_datasheet", "read_datasheet", "save"],
+        action: Literal[
+            "find",
+            "lookup",
+            "fetch_datasheet",
+            "read_datasheet",
+            "owned",
+            "save",
+            "import",
+        ],
         kind: str | None = None,
         value: str | None = None,
         filters: dict[str, Any] | None = None,

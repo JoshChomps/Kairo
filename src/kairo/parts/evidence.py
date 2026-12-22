@@ -40,6 +40,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from kairo.units import SCALES
+
 Verdict = Literal["proven", "wrong", "unproven"]
 
 #: A gap wider than this share of the letters' height parts two words.
@@ -833,19 +835,6 @@ _TOLERANCES = {
 }
 #: The parameters `check_figures` can look for.
 PROVABLE = frozenset(_FIGURES) | frozenset(_TOLERANCES)
-_SCALES = {
-    "p": 1e-12,
-    "n": 1e-9,
-    "u": 1e-6,
-    "\u00b5": 1e-6,
-    "\u03bc": 1e-6,
-    "m": 1e-3,
-    "": 1.0,
-    "k": 1e3,
-    "K": 1e3,
-    "M": 1e6,
-    "G": 1e9,
-}
 _UNIT = re.compile(
     r"([pnu\u00b5\u03bcmkKMG]?)(V|A|Hz|F|H|W|\u2126|\u03a9)(?:dc|DC|rms)?"
 )
@@ -874,7 +863,7 @@ def read_unit(text: str) -> tuple[str, float] | None:
     if found is None:
         return None
     unit = "ohm" if found[2] in "\u2126\u03a9" else found[2]
-    return unit, _SCALES[found[1]]
+    return unit, SCALES[found[1]]
 
 
 @dataclass(frozen=True, slots=True)

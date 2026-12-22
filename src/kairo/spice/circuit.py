@@ -160,25 +160,6 @@ class Circuit:
     engines: tuple[str, ...] = ("ngspice", "xyce")
     xyce_includes: tuple[str, ...] = ()
 
-    def pin_source(self, ref: str, number: str) -> str:
-        """The 0 V source in series with one pin.
-
-        Args:
-            ref: The part.
-            number: The pin's number.
-
-        Returns:
-            The source's name. Its current is the current flowing from
-            the net into the pin.
-
-        Raises:
-            KeyError: If the pin is not connected in the design.
-        """
-        for name, pin in self.pins.items():
-            if pin == (ref, number):
-                return name
-        raise KeyError(f"{ref}.{number}")
-
 
 def _slug(text: str) -> str:
     """A name a simulator accepts, different for different inputs."""

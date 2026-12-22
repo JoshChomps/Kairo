@@ -197,8 +197,9 @@ class DesignTools:
         self._sessions: dict[Path, DesignSession] = {}
         self._edits: dict[Path, Session] = {}
         self._simulations = 0
-        self._catalogue_opened = False
         self._catalogue_found: Catalogue | None = None
+        #: Why the catalogue on this computer could not be used, if it could not.
+        self._catalogue_fault: str | None = None
         self._filled: Filled | None = None
         self._remembered: Remembered | None = None
         self._read: list[str] = []
@@ -323,7 +324,7 @@ class DesignTools:
             owned_notes.append(f"The user's own parts were not looked at: {exc}")
         if catalogue is None and not owned:
             raise ToolError(
-                "E_CATALOGUE_UNAVAILABLE: no parts catalogue is on this computer, "
+                f"E_CATALOGUE_UNAVAILABLE: {self._no_catalogue()}, "
                 "so parts (action 'find') fails the same way for every part. "
                 "The design does "
                 "not need it: give each part its kind and the value the request "
@@ -439,9 +440,9 @@ class DesignTools:
             parts = [looked_up(part, catalogue) for part in parts]
         else:
             notes.append(
-                "No parts catalogue is on this computer, so no row was checked "
-                "against one: build it with python -m kairo.parts.catalogue, "
-                "then import the list again."
+                f"No row was checked against a catalogue: {self._no_catalogue()}. "
+                "Build one with python -m kairo.parts.catalogue, then import the "
+                "list again."
             )
         try:
             before = self._owned.put(
@@ -621,8 +622,8 @@ class DesignTools:
         listed = catalogue.lookup(asked) if catalogue is not None else None
         if catalogue is None:
             notes.append(
-                "No parts catalogue on this computer, so there is no JLCPCB "
-                "listing; build one with python -m kairo.parts.catalogue."
+                f"There is no JLCPCB listing: {self._no_catalogue()}. Build one "
+                "with python -m kairo.parts.catalogue."
             )
         if listed is None and re.fullmatch(r"[Cc]\d+", asked):
             raise ToolError(
@@ -1023,18 +1024,30 @@ class DesignTools:
         return out
 
     def _catalogue(self) -> Catalogue | None:
-        """The parts catalogue, if one is set or is in the cache folder."""
-        if self._catalogue_opened:
-            return self._catalogue_found
-        self._catalogue_opened = True
-        settings = self._workspace.settings
-        path = settings.parts_catalogue or settings.cache_dir / FILE_NAME
-        if path.is_file():
-            try:
-                self._catalogue_found = Catalogue(path)
-            except CatalogueError as exc:
-                raise ToolError(f"E_CATALOGUE_UNAVAILABLE: {exc}") from exc
+        """The parts catalogue, if one is set or is in the cache folder.
+
+        It is looked for until one opens, so one built while the server runs
+        is used at once. One that cannot be read stops nothing, since no
+        design needs it, but is said each time (`_no_catalogue`, `_noted`):
+        said once, it then passed for a computer with no catalogue at all.
+        """
+        if self._catalogue_found is None:
+            settings = self._workspace.settings
+            path = settings.parts_catalogue or settings.cache_dir / FILE_NAME
+            self._catalogue_fault = None
+            if path.is_file():
+                try:
+                    self._catalogue_found = Catalogue(path)
+                except CatalogueError as exc:
+                    self._catalogue_fault = str(exc)
         return self._catalogue_found
+
+    def _no_catalogue(self) -> str:
+        """Why there is no catalogue to ask, to open a sentence with."""
+        fault = self._catalogue_fault
+        if fault is None:
+            return "no parts catalogue is on this computer"
+        return f"the parts catalogue on this computer cannot be used ({fault})"
 
     def _noted(self, out: dict[str, Any]) -> dict[str, Any]:
         """Add what the catalogue did for the design just read, if anything."""
@@ -1042,6 +1055,10 @@ class DesignTools:
             out["parts_store"] = self._remembered.as_dict()
         if self._filled:
             out["catalogue"] = self._filled.as_dict()
+        elif self._catalogue_fault is not None:
+            out["catalogue"] = {
+                "note": f"No figure was filled in: {self._no_catalogue()}."
+            }
         return out
 
     def design_schema(self, part: str = "design") -> dict[str, Any]:

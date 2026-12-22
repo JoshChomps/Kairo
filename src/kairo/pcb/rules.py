@@ -202,11 +202,6 @@ def pair_rules(classes: Sequence[RoutingClass]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def clearances(classes: Sequence[RoutingClass]) -> dict[str, float]:
-    """Each net's clearance, by KiCad's name."""
-    return {net: c.clearance for c in classes for net in c.nets}
-
-
 def via_of(board: Board) -> tuple[float, float] | None:
     """The Default class's via, as diameter and drill, if the design states it."""
     if not board.net_classes:

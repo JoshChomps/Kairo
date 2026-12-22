@@ -16,7 +16,7 @@ designer edited the copy.
 from __future__ import annotations
 
 from kairo.kicad.emit import copy
-from kairo.kicad.sexpr import Atom, SList
+from kairo.kicad.sexpr import Atom, SexprError, SList, encode_string, parse
 from kairo.library.reader import LibraryFormatError
 
 
@@ -85,6 +85,46 @@ def embedded_symbol(library: SList, name: str, nickname: str) -> SList:
             continue
         items.append(copy(child))
     return SList(items)
+
+
+def symbol_alone(text: str, name: str) -> SList | None:
+    """Read one symbol of a library file, and those it extends, and no others.
+
+    A library is megabytes of which a drawing needs a few symbols, and
+    parsing it whole took nine tenths of the time a drawing takes. KiCad
+    writes each symbol on a line of its own, one tab in, and closes it the
+    same way, so a symbol can be cut out by those two lines.
+
+    Args:
+        text: The library file's text.
+        name: The symbol's name in the library.
+
+    Returns:
+        A library root holding only those symbols, for `embedded_symbol`;
+        ``None`` if the file is not laid out as KiCad writes it, or does
+        not hold each symbol exactly once, and so must be parsed whole.
+    """
+    root = SList([Atom.symbol("kicad_symbol_lib")])
+    taken: set[str] = set()
+    while name not in taken:
+        taken.add(name)
+        opening = f'\n\t(symbol "{encode_string(name)}"'
+        start = text.find(opening)
+        end = text.find("\n\t)", start)
+        if start < 0 or end < 0 or text.find(opening, end) >= 0:
+            return None
+        try:
+            top = parse(text[start : end + len("\n\t)")]).items
+        except SexprError:
+            return None
+        if len(top) != 1 or not isinstance(top[0], SList):
+            return None
+        root.items.append(top[0])
+        link = top[0].first("extends")
+        if link is None:
+            return root
+        name = link.values()[0]
+    return None
 
 
 def _properties(own: SList, base: SList) -> list[SList]:

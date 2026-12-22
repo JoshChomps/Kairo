@@ -54,6 +54,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from kairo.units import SCALES
+
 #: Where the jlcparts project publishes its snapshot. It is a zip split
 #: into pieces ``cache.z01``, ``cache.z02`` and so on, then ``cache.zip``;
 #: how many depends on the snapshot's size (four on 2026-10-11, eight on
@@ -92,19 +94,6 @@ _SUBCATEGORIES: dict[str, tuple[Kind, str]] = {
 }
 #: A converter's listed topology as Kairo names it; others are not kept.
 _TOPOLOGIES = {"Buck": "buck", "Boost": "boost"}
-_PREFIXES = {
-    "p": 1e-12,
-    "n": 1e-9,
-    "u": 1e-6,
-    "µ": 1e-6,
-    "μ": 1e-6,
-    "m": 1e-3,
-    "": 1.0,
-    "k": 1e3,
-    "K": 1e3,
-    "M": 1e6,
-    "G": 1e9,
-}
 _QUANTITY = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([pnuµμmkKMG]?)(Ω|F|Hz|H|V|A|W)")
 _SYMMETRIC = re.compile(r"±\s*([0-9]+(?:\.[0-9]+)?)\s*%")
 _TEMPCO = re.compile(r"±\s*([0-9]+(?:\.[0-9]+)?)\s*ppm/℃")
@@ -254,7 +243,7 @@ def quantity(text: object, unit: str) -> float | None:
     found = _QUANTITY.match(text.strip())
     if found is None or found.group(3) != unit:
         return None
-    return float(found.group(1)) * _PREFIXES[found.group(2)]
+    return float(found.group(1)) * SCALES[found.group(2)]
 
 
 def read_listing(
@@ -301,8 +290,8 @@ def read_listing(
         listed = str(attributes.get("Voltage - Forward(Vf)", "")).strip()
         spread = _RANGE.fullmatch(listed)
         if spread is not None:
-            low = float(spread.group(1)) * _PREFIXES[spread.group(2)]
-            high = float(spread.group(3)) * _PREFIXES[spread.group(4)]
+            low = float(spread.group(1)) * SCALES[spread.group(2)]
+            high = float(spread.group(3)) * SCALES[spread.group(4)]
             if 0 < low <= high:
                 middle = (low + high) / 2
                 out["v_f"] = middle
@@ -320,7 +309,7 @@ def _single(text: object, unit: str) -> float | None:
     found = _QUANTITY.fullmatch(text.strip())
     if found is None or found.group(3) != unit:
         return None
-    return float(found.group(1)) * _PREFIXES[found.group(2)]
+    return float(found.group(1)) * SCALES[found.group(2)]
 
 
 def _span(text: object) -> tuple[float | None, float | None]:
@@ -331,8 +320,8 @@ def _span(text: object) -> tuple[float | None, float | None]:
     if spread is None:
         one = _single(text, "V")
         return one, one
-    low = float(spread.group(1)) * _PREFIXES[spread.group(2)]
-    high = float(spread.group(3)) * _PREFIXES[spread.group(4)]
+    low = float(spread.group(1)) * SCALES[spread.group(2)]
+    high = float(spread.group(3)) * SCALES[spread.group(4)]
     return (low, high) if 0 < low <= high else (None, None)
 
 
@@ -649,12 +638,18 @@ class Catalogue:
             self._db = sqlite3.connect(
                 f"file:{path.as_posix()}?mode=ro", uri=True, check_same_thread=False
             )
+        except sqlite3.Error as exc:
+            raise CatalogueError(f"{path.name} cannot be opened: {exc}") from exc
+        try:
             meta = dict(self._db.execute("select key, value from meta").fetchall())
         except sqlite3.Error as exc:
+            # Left open, Windows would not let the file be built again.
+            self._db.close()
             raise CatalogueError(
                 f"{path.name} is not a parts catalogue: {exc}"
             ) from exc
         if meta.get("layout") != LAYOUT:
+            self._db.close()
             raise CatalogueError(
                 f"{path.name} is not a parts catalogue this Kairo built; build "
                 "it again with python -m kairo.parts.catalogue build"
@@ -787,15 +782,23 @@ class Catalogue:
             # them would pass SQLite's limit on values.
             clauses.append(f"lcsc in ({', '.join(str(int(n)) for n in among)})")
         where = " and ".join(clauses)
-        total = self._db.execute(
-            f"select count(*) from parts where {where}", values
-        ).fetchone()[0]
-        rows = self._db.execute(
-            f"select {', '.join(_COLUMNS)} from parts where {where} "
-            "order by basic desc, stock desc, lcsc limit ?",
+        best_first = "order by basic desc, stock desc, lcsc"
+        # Counted and ranked in one pass by number alone, then read whole:
+        # a regulator search goes through every part of its kind, and
+        # counting apart from ranking went through them twice.
+        ranked = self._db.execute(
+            f"select lcsc, count(*) over () from parts where {where} "
+            f"{best_first} limit ?",
             (*values, limit),
         ).fetchall()
-        return [_part(row) for row in rows], int(total)
+        if not ranked:
+            return [], 0
+        rows = self._db.execute(
+            f"select {', '.join(_COLUMNS)} from parts "
+            f"where lcsc in ({', '.join('?' * len(ranked))}) {best_first}",
+            [number for number, _ in ranked],
+        ).fetchall()
+        return [_part(row) for row in rows], int(ranked[0][1])
 
 
 def _part(row: Sequence[Any]) -> CataloguePart:

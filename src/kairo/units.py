@@ -25,6 +25,13 @@ PREFIXES: dict[str, int] = {
     "M": 6,
     "G": 9,
 }
+#: What each prefix multiplies by, as listings and datasheets print them:
+#: none at all, and a capital K for kilo, which a design may not write.
+SCALES: dict[str, float] = {
+    "": 1.0,
+    "K": 1e3,
+    **{prefix: float(f"1e{power}") for prefix, power in PREFIXES.items()},
+}
 #: Units that take a prefix. The empty unit is a bare number such as a
 #: resistor value written ``1k``.
 SCALED_UNITS = ("V", "A", "W", "J", "F", "H", "Hz", "s", "ohm", "")

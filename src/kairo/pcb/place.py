@@ -54,13 +54,13 @@ from pathlib import Path
 
 from kairo.kicad.sexpr import SList, parse
 from kairo.library.index import LibraryIndex
-from kairo.pcb.geometry import rotate
+from kairo.pcb.geometry import box_area, boxes_overlap, rotate
 
 Rect = tuple[float, float, float, float]
 
-#: The compass words a block's side may use, as fractions of the board.
-_ACROSS = {"west": (0.0, 1 / 3), "center": (1 / 3, 2 / 3), "east": (2 / 3, 1.0)}
-_DOWN = {"north": (0.0, 1 / 3), "middle": (1 / 3, 2 / 3), "south": (2 / 3, 1.0)}
+#: The compass words a block's side may use, west to east and north to south.
+_ACROSS: tuple[str, ...] = ("west", "center", "east")
+_DOWN: tuple[str, ...] = ("north", "middle", "south")
 #: The turn that makes a footprint's library top face each edge.
 _FACING = {"north": 0.0, "west": 90.0, "south": 180.0, "east": 270.0}
 
@@ -408,21 +408,6 @@ class Item:
     pads: Mapping[str, str] = field(default_factory=dict[str, str])
     margin: float | None = None
     halo: float = 0.0
-
-
-def region(side: str, width: float, height: float) -> Rect:
-    """The part of the board a compass side names, in mm from its corner."""
-    across, down = (0.0, 1.0), (0.0, 1.0)
-    for word in side.split("-"):
-        if word in _ACROSS:
-            across = _ACROSS[word]
-        elif word in _DOWN:
-            down = _DOWN[word]
-        else:
-            raise PlacementError(
-                f"side {side!r}: {word!r} is not one of {sorted([*_ACROSS, *_DOWN])}"
-            )
-    return (across[0] * width, down[0] * height, across[1] * width, down[1] * height)
 
 
 #: The least share of the board's width or a column's height a cell gets,
@@ -1029,7 +1014,7 @@ def _nearest_spot(
             # The spatial index holds every seated part under its halo, which
             # holds its courtyard; parts still waiting are off the board.
             if not state.inside(rect) or any(
-                _overlap(rect, state.parts[j].rect)
+                boxes_overlap(rect, state.parts[j].rect)
                 for j in state.bins.near(rect)
                 if j != k and j not in waiting
             ):
@@ -1301,7 +1286,7 @@ class _State:
         for j in self.bins.near(rect):
             if j == i or j in ignore:
                 continue
-            if _overlap(rect, self.parts[j].rect):
+            if boxes_overlap(rect, self.parts[j].rect):
                 return False
         return True
 
@@ -1370,14 +1355,16 @@ class _State:
             if not math.isfinite(p.rect[0]):
                 continue
             for zone, net in zones:
-                if net not in nets and _overlap(rect, _placed(zone, p.x, p.y, p.turn)):
+                if net not in nets and boxes_overlap(
+                    rect, box_placed(zone, p.x, p.y, p.turn)
+                ):
                     return False
         for zone, net in self.fronts.get(i, ()):
-            spot = _placed(zone, x, y, turn)
+            spot = box_placed(zone, x, y, turn)
             for k, other in enumerate(self.parts):
                 if k == i or k in ignore or net in self.nets_on[k]:
                     continue
-                if _overlap(spot, other.rect):
+                if boxes_overlap(spot, other.rect):
                     return False
         return True
 
@@ -1404,7 +1391,7 @@ class _State:
             range(len(self.parts)),
             key=lambda i: (
                 self.parts[i].item.edge is None,
-                -_area(self.parts[i].item.outline.courtyard),
+                -box_area(self.parts[i].item.outline.courtyard),
                 self.parts[i].item.ref,
             ),
         )
@@ -1542,7 +1529,7 @@ class _State:
             range(n),
             key=lambda i: (
                 self.parts[i].item.edge is None,
-                -_area(self.parts[i].item.outline.courtyard),
+                -box_area(self.parts[i].item.outline.courtyard),
                 self.parts[i].item.ref,
             ),
         )
@@ -1679,7 +1666,7 @@ class _State:
                 return
             if strict and self.fronts and not self.fronts_clear(i, x, y, t, moved):
                 return
-        if strict and len(rects) == 2 and _overlap(rects[0], rects[1]):
+        if strict and len(rects) == 2 and boxes_overlap(rects[0], rects[1]):
             return
         old = [(i, self.parts[i].x, self.parts[i].y, self.parts[i].turn) for i in moved]
         before = sum(self.stray(i) for i in moved) + self._crowd(moved)
@@ -1830,18 +1817,10 @@ def _fronts(item: Item) -> list[tuple[Rect, str]]:
     return zones
 
 
-def _placed(rect: Rect, x: float, y: float, turn: float) -> Rect:
+def box_placed(rect: Rect, x: float, y: float, turn: float) -> Rect:
     """A box about a part's origin, turned and moved where the part stands."""
     left, top, right, bottom = turned(rect, turn)
     return (x + left, y + top, x + right, y + bottom)
-
-
-def _overlap(a: Rect, b: Rect) -> bool:
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-
-
-def _area(rect: Rect) -> float:
-    return (rect[2] - rect[0]) * (rect[3] - rect[1])
 
 
 def _snap(value: float) -> float:

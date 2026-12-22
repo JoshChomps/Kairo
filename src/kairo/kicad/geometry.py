@@ -128,18 +128,6 @@ def pin_outward(placement: Placement, angle: float) -> tuple[int, int]:
     return (round(dx), round(dy))
 
 
-def snap(value: float) -> float:
-    """The nearest point of KiCad's 1.27 mm grid.
-
-    Args:
-        value: A length in mm.
-
-    Returns:
-        The nearest multiple of 1.27 mm, rounded to KiCad's 100 nm unit.
-    """
-    return round(round(value / GRID) * GRID, 4)
-
-
 @dataclass(frozen=True, slots=True)
 class Box:
     """A rectangle with sides along the axes, in mm.

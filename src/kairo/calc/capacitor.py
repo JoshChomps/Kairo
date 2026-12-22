@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 from kairo.calc.result import Accuracy, CalcResult, Given, Missing
 from kairo.parts.store import BiasCurve, PartsError
 from kairo.units import Quantity
@@ -200,80 +198,6 @@ def mlcc_effective_capacitance(
             done=True,
         ),
     )
-
-
-def regulator_stability(
-    c_effective_min: float,
-    c_effective_max: float,
-    esr: Given | None,
-    *,
-    c_min: Given | None,
-    esr_min: Given | None,
-    esr_max: Given | None,
-    ref: str | None = None,
-) -> tuple[Literal["pass", "fail", "unverified"], tuple[str, ...]]:
-    """Whether an output capacitor sits inside a regulator's stable region.
-
-    The region is the datasheet's: a least capacitance and a range of
-    equivalent series resistance. With no region given, or no ESR for the
-    capacitor, the answer is ``unverified``; Kairo does not assume a
-    regulator is stable with any capacitor.
-
-    Source: the regulator's datasheet stability chart or table.
-
-    Args:
-        c_effective_min: The least effective capacitance, in F.
-        c_effective_max: The most, in F.
-        esr: The capacitor's ESR, in ohm, with its tolerance if known.
-        c_min: The least capacitance the datasheet requires, in F.
-        esr_min: The lowest ESR the datasheet allows, in ohm.
-        esr_max: The highest ESR the datasheet allows, in ohm.
-        ref: The regulator's reference.
-
-    Returns:
-        ``pass``, ``fail`` or ``unverified``, and one line per reason.
-    """
-    who = ref or "the regulator"
-    reasons: list[str] = []
-    if c_min is None or esr_min is None or esr_max is None:
-        return (
-            "unverified",
-            (
-                f"{who}: no stable region given (least capacitance, and lowest "
-                "and highest ESR, from its datasheet's stability chart or table)",
-            ),
-        )
-    if c_effective_min < c_min.number:
-        reasons.append(
-            f"{who}: the output capacitance can be {c_effective_min:.3g} F, below "
-            f"the {c_min.number:.3g} F its datasheet requires ({c_min.origin})"
-        )
-    if c_effective_max < c_effective_min:
-        raise ValueError("the capacitance range is the wrong way round")
-    if esr is None:
-        if reasons:
-            return ("fail", tuple(reasons))
-        return ("unverified", (f"{who}: no ESR given for the output capacitor",))
-    spread = (esr.tolerance or 0.0) / 100.0
-    lowest, highest = esr.number * (1 - spread), esr.number * (1 + spread)
-    if lowest < esr_min.number:
-        reasons.append(
-            f"{who}: the capacitor's ESR can be {lowest:.3g} ohm, below the "
-            f"{esr_min.number:.3g} ohm its datasheet requires ({esr_min.origin})"
-        )
-    if highest > esr_max.number:
-        reasons.append(
-            f"{who}: the capacitor's ESR can be {highest:.3g} ohm, above the "
-            f"{esr_max.number:.3g} ohm its datasheet allows ({esr_max.origin})"
-        )
-    if reasons:
-        return ("fail", tuple(reasons))
-    if esr.tolerance is None:
-        return (
-            "unverified",
-            (f"{who}: the capacitor's ESR has no tolerance, so its range is unknown",),
-        )
-    return ("pass", ())
 
 
 def _accuracy(

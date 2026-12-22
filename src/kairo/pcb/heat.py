@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 
 from kairo.ir import Design
 from kairo.pcb.board_writer import Zone
+from kairo.pcb.geometry import box_area
 from kairo.pcb.place import Outline, placed_pads
 from kairo.pcb.stages import Rect, plane_layers
 
@@ -106,10 +107,7 @@ def _tab(
     if len(surface) < 2:
         return None
 
-    def area(box: Rect) -> float:
-        return (box[2] - box[0]) * (box[3] - box[1])
-
-    ranked = sorted(surface, key=lambda p: area(p[1]), reverse=True)
-    if area(ranked[0][1]) < TAB_RATIO * area(ranked[1][1]):
+    ranked = sorted(surface, key=lambda p: box_area(p[1]), reverse=True)
+    if box_area(ranked[0][1]) < TAB_RATIO * box_area(ranked[1][1]):
         return None
     return ranked[0]

@@ -91,20 +91,6 @@ class Waveform:
         return min(self.y)
 
 
-def time_of_peak(wave: Waveform, *, highest: bool = True) -> float:
-    """When a waveform is at its largest or smallest sample.
-
-    Args:
-        wave: The waveform.
-        highest: The largest sample if true, the smallest if false.
-
-    Returns:
-        The time of the first such sample, in seconds.
-    """
-    target = wave.highest if highest else wave.lowest
-    return wave.t[wave.y.index(target)]
-
-
 def has_settled(wave: Waveform, band: float, *, tail: float = 0.1) -> bool:
     """Whether a waveform has stopped moving by the end of its record.
 
@@ -252,23 +238,6 @@ def peak_to_peak(wave: Waveform, *, after: float | None = None) -> float:
     if not kept:
         raise MeasureError(f"no samples at or after {begin} s")
     return max(kept) - min(kept)
-
-
-def integral(wave: Waveform) -> float:
-    """The area under a waveform, by the trapezium rule.
-
-    Used for charge (the integral of a current) and energy (of a power).
-
-    Args:
-        wave: The waveform.
-
-    Returns:
-        The area, in the waveform's unit times seconds.
-    """
-    return sum(
-        0.5 * (wave.y[i] + wave.y[i - 1]) * (wave.t[i] - wave.t[i - 1])
-        for i in range(1, len(wave.t))
-    )
 
 
 def gain_db(response: complex, reference: complex) -> float:

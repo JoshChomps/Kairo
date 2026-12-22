@@ -53,13 +53,6 @@ CLAMPS: dict[str, str] = {
     "Device:D_TVS": "tvs",
     "Device:D_TVS_Small": "tvs",
 }
-#: Libraries whose parts take a net off the board.
-_OFF_BOARD = frozenset({"Connector", "Connector_Generic"})
-#: Libraries whose parts connect nothing beyond a pad to probe.
-_PADS = frozenset({"TestPoint"})
-#: Symbol names of pads to probe. KiCad keeps its own in the Connector
-#: library (Connector:TestPoint), which would otherwise read as off the board.
-_PAD_NAMES = ("TestPoint",)
 
 
 @dataclass(frozen=True, slots=True)

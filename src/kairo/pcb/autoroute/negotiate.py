@@ -86,9 +86,7 @@ def _negotiate(
     for _ in range(tune.iterations):
         report["rounds"] += 1
         for net in todo:
-            for cell in claimed.pop(net.name, set()):
-                use[cell] -= 1
-            _far_drop(grid, net.name)
+            _release(grid, net.name, claimed, use)
             bad = contested.get(net.name)
             if tune.granular and bad and paths.get(net.name):
                 kept = [
@@ -109,11 +107,7 @@ def _negotiate(
                     tune,
                 )
             paths[net.name] = runs
-            cells = _footprint(grid, runs, classes[net.klass], tune.pitch, via)
-            claimed[net.name] = cells
-            for cell in cells:
-                use[cell] += 1
-            _far_take(grid, net.name, net.klass, runs, tune.pitch, via)
+            _claim(grid, net, runs, claimed, use, classes, tune, via)
         contested = {net.name: crossing(net.name) for net in order}
         todo = [net for net in order if contested[net.name]]
         if not todo:
@@ -129,20 +123,14 @@ def _negotiate(
         bad = crossing(net.name)
         if not bad:
             continue
-        for cell in claimed.pop(net.name, set()):
-            use[cell] -= 1
-        _far_drop(grid, net.name)
+        _release(grid, net.name, claimed, use)
         kept = [
             run
             for run in paths[net.name]
             if not (bad & (_centres(grid, [run])[0] | _centres(grid, [run])[1]))
         ]
         paths[net.name] = kept
-        cells = _footprint(grid, kept, classes[net.klass], tune.pitch, via)
-        claimed[net.name] = cells
-        for cell in cells:
-            use[cell] += 1
-        _far_take(grid, net.name, net.klass, kept, tune.pitch, via)
+        _claim(grid, net, kept, claimed, use, classes, tune, via)
     # Completion: each net still in pieces tries once more, other nets'
     # routes now walls, vias at half price, from all the copper it has.
     gentle = replace(tune, via_cost=tune.via_cost / 2)
@@ -151,20 +139,14 @@ def _negotiate(
         kept = paths.get(net.name, [])
         if len(net.pieces) - 1 - len(kept) - len(net.unreachable) <= 0:
             continue
-        for cell in claimed.pop(net.name, set()):
-            use[cell] -= 1
-        _far_drop(grid, net.name)
+        _release(grid, net.name, claimed, use)
         more = _rejoin(
             grid, net, kept, foes, net_id, use, history, present, gentle, hard=True
         )
         report["completed"] += len(more)
         kept = kept + more
         paths[net.name] = kept
-        cells = _footprint(grid, kept, classes[net.klass], tune.pitch, via)
-        claimed[net.name] = cells
-        for cell in cells:
-            use[cell] += 1
-        _far_take(grid, net.name, net.klass, kept, tune.pitch, via)
+        _claim(grid, net, kept, claimed, use, classes, tune, via)
     report["rescued"] = 0
     if tune.rescue:
         report["rescued"] = _rescue(
@@ -176,6 +158,33 @@ def _negotiate(
             grid, order, paths, claimed, use, history, foes, net_id, classes, tune, via
         )
     return paths, use, claimed
+
+
+def _claim(
+    grid: Grid,
+    net: _Net,
+    runs: list[list[int]],
+    claimed: dict[str, set[int]],
+    use: array[int],
+    classes: Sequence[NetClass],
+    tune: Settings,
+    via: float,
+) -> None:
+    """Count the room a net's runs take, near and far, as that net's."""
+    cells = _footprint(grid, runs, classes[net.klass], tune.pitch, via)
+    claimed[net.name] = cells
+    for cell in cells:
+        use[cell] += 1
+    _far_take(grid, net.name, net.klass, runs, tune.pitch, via)
+
+
+def _release(
+    grid: Grid, name: str, claimed: dict[str, set[int]], use: array[int]
+) -> None:
+    """Give back the room `_claim` counted for a net."""
+    for cell in claimed.pop(name, set()):
+        use[cell] -= 1
+    _far_drop(grid, name)
 
 
 #: A run is a detour, worth trying again, when it is this much longer than
@@ -213,16 +222,10 @@ def _tidy(
 
     def commit(name: str, runs: list[list[int]]) -> None:
         paths[name] = runs
-        cells = _footprint(grid, runs, classes[by_name[name].klass], tune.pitch, via)
-        claimed[name] = cells
-        for cell in cells:
-            use[cell] += 1
-        _far_take(grid, name, by_name[name].klass, runs, tune.pitch, via)
+        _claim(grid, by_name[name], runs, claimed, use, classes, tune, via)
 
     def release(name: str) -> None:
-        for cell in claimed.pop(name, set()):
-            use[cell] -= 1
-        _far_drop(grid, name)
+        _release(grid, name, claimed, use)
 
     replaced = 0
     for net in order:
@@ -323,17 +326,11 @@ def _rescue(
     by_name = {net.name: net for net in order}
 
     def release(name: str) -> None:
-        for cell in claimed.pop(name, set()):
-            use[cell] -= 1
-        _far_drop(grid, name)
+        _release(grid, name, claimed, use)
 
     def commit(name: str, runs: list[list[int]]) -> None:
         paths[name] = runs
-        cells = _footprint(grid, runs, classes[by_name[name].klass], tune.pitch, via)
-        claimed[name] = cells
-        for cell in cells:
-            use[cell] += 1
-        _far_take(grid, name, by_name[name].klass, runs, tune.pitch, via)
+        _claim(grid, by_name[name], runs, claimed, use, classes, tune, via)
 
     def crosses(name: str) -> bool:
         own = claimed.get(name, set())

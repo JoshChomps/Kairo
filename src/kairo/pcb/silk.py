@@ -20,8 +20,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from kairo.pcb.geometry import Rect, rotate
-from kairo.pcb.place import Outline, placed_pads, turned
+from kairo.pcb.geometry import Rect, box_area, boxes_overlap, rotate
+from kairo.pcb.place import Outline, box_placed, placed_pads, turned
 
 #: A character's advance in KiCad's stroke font, as a share of the size.
 CHAR_WIDTH = 0.9
@@ -83,12 +83,12 @@ def labels(
             for _, box, layer in placed_pads(outline, x, y, turn)
             if layer in ("F.Cu", "all")
         ]
-        taken += [_grow(_moved(box, x, y, turn), MARGIN) for box in outline.silk]
+        taken += [_grow(box_placed(box, x, y, turn), MARGIN) for box in outline.silk]
         left, top, right, bottom = turned(outline.courtyard, turn)
         bodies[ref] = (x + left, y + top, x + right, y + bottom)
     inner = (board[0] + edge, board[1] + edge, board[2] - edge, board[3] - edge)
     out: dict[str, Label] = {}
-    order = sorted(bodies, key=lambda r: -_area(bodies[r]))
+    order = sorted(bodies, key=lambda r: -box_area(bodies[r]))
     for ref in order:
         body = bodies[ref]
         x, y, turn = places[ref]
@@ -97,7 +97,9 @@ def labels(
         for size in SIZES:
             for spot in _spots(ref, body, size, pads, inner):
                 box = _box(spot, ref, size)
-                if _within(box, inner) and not any(_hits(box, t) for t in taken):
+                if _within(box, inner) and not any(
+                    boxes_overlap(box, t) for t in taken
+                ):
                     found = Label(spot[0], spot[1], spot[2], size)
                     break
             if found is not None:
@@ -151,7 +153,7 @@ def _spots(
     # Over the part's body only as a last resort when no outside spot fits.
     if right - left >= w + 2 * MARGIN and bottom - top >= h + 2 * MARGIN:
         centre = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
-        if not any(_hits(_grow(centre, MARGIN), p) for p in pads):
+        if not any(boxes_overlap(_grow(centre, MARGIN), p) for p in pads):
             out.append((cx, cy, 0.0))
     return out
 
@@ -164,17 +166,8 @@ def _box(spot: tuple[float, float, float], ref: str, size: float) -> Rect:
     return (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
 
 
-def _moved(box: Rect, x: float, y: float, turn: float) -> Rect:
-    left, top, right, bottom = turned(box, turn)
-    return (x + left, y + top, x + right, y + bottom)
-
-
 def _grow(box: Rect, by: float) -> Rect:
     return (box[0] - by, box[1] - by, box[2] + by, box[3] + by)
-
-
-def _hits(a: Rect, b: Rect) -> bool:
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
 def _within(box: Rect, inner: Rect) -> bool:
@@ -184,7 +177,3 @@ def _within(box: Rect, inner: Rect) -> bool:
         and box[2] <= inner[2]
         and box[3] <= inner[3]
     )
-
-
-def _area(box: Rect) -> float:
-    return (box[2] - box[0]) * (box[3] - box[1])

@@ -283,7 +283,6 @@ class Moved:
         wires: How many wires that then led nowhere were removed.
         labels: The text of each label removed with them.
         power: The references of the power symbols removed with them.
-        added_power: The references of the power symbols added.
         left: What was left that a person may want to look at.
         shortened: How many wires were cut back to where something else
             joins them.
@@ -296,7 +295,6 @@ class Moved:
     wires: int
     labels: tuple[str, ...]
     power: tuple[str, ...]
-    added_power: tuple[str, ...]
     left: tuple[str, ...]
     shortened: int = 0
 
@@ -748,7 +746,6 @@ def reconnect(project: Project, pin: str, net: str) -> Moved:
         cut.wires,
         tuple(cut.labels),
         tuple(cut.power),
-        tuple(power_refs),
         tuple(cut.left),
         cut.shortened,
     )

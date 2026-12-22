@@ -89,7 +89,7 @@ from kairo.kicad.routing import (
     route_groups,
 )
 from kairo.kicad.sexpr import Atom, SList, parse, to_text
-from kairo.library.embed import embedded_symbol
+from kairo.library.embed import embedded_symbol, symbol_alone
 from kairo.library.grounding import Grounded, GroundedPin
 from kairo.library.index import LibraryIndex
 from kairo.library.kinds import is_terminal
@@ -521,11 +521,12 @@ class _Ids:
 
 
 class Libraries:
-    """Symbols read from library files, each file parsed once."""
+    """Symbols read from library files, each file read once."""
 
     def __init__(self, index: LibraryIndex) -> None:
         """Start with nothing read."""
         self._index = index
+        self._texts: dict[Path, str] = {}
         self._roots: dict[Path, SList] = {}
         self._embedded: dict[str, SList] = {}
 
@@ -535,10 +536,13 @@ class Libraries:
             path = self._index.symbol_file(lib_id)
             if path is None:
                 raise WriterError(f"the libraries have no symbol {lib_id!r}")
-            if path not in self._roots:
-                self._roots[path] = parse(path.read_bytes().decode("utf-8")).root
+            if path not in self._texts:
+                self._texts[path] = path.read_bytes().decode("utf-8")
             nickname, _, name = lib_id.partition(":")
-            self._embedded[lib_id] = embedded_symbol(self._roots[path], name, nickname)
+            root = self._roots.get(path) or symbol_alone(self._texts[path], name)
+            if root is None:
+                root = self._roots[path] = parse(self._texts[path]).root
+            self._embedded[lib_id] = embedded_symbol(root, name, nickname)
         return self._embedded[lib_id]
 
     def used(self) -> list[SList]:

@@ -66,7 +66,7 @@ _PUSHES = frozenset({"output", "bidirectional", "tri_state"})
 #: Pin names that choose an I2C chip's address, matched whole.
 _ADDRESS = re.compile(r"^(A\d|AD\d?|ADDR?\d?|ADR\d?|AS|SA\d|SDO)$")
 #: Pin names that mark a regulator's feedback input, matched whole.
-_FEEDBACK = frozenset({"FB", "VFB", "ADJ", "FEEDBACK"})
+FEEDBACK_PINS = frozenset({"FB", "VFB", "ADJ", "FEEDBACK"})
 #: Pin names of a switching regulator's switch node and of its bootstrap.
 _SWITCH = re.compile(r"^(SW|LX|PH|PHASE)\d?$")
 _BOOT = re.compile(r"^(BOOT|C?BST|VBST|BOOST|CBOOT|CB|BS)\d?$")
@@ -585,7 +585,7 @@ def _divider_misses(w: _Wiring) -> list[Remark]:
         if r.type == "rail_voltage"
     }
     for pin in w.grounded.pins:
-        if pin.pin.name.upper() not in _FEEDBACK or pin.net in w.rails:
+        if pin.pin.name.upper() not in FEEDBACK_PINS or pin.net in w.rails:
             continue
         ends: dict[str, list[str]] = {"top": [], "bottom": []}
         rail = ""

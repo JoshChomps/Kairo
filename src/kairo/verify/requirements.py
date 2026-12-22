@@ -2400,25 +2400,9 @@ def _holdup(
             [f"Give {net} the role power and its voltage"],
             where,
         )
-    grounds = {name for name, item in design.nets.items() if item.role == "ground"}
-    joined: dict[str, set[str]] = {}
-    for pin in grounded.pins:
-        joined.setdefault(pin.ref, set()).add(pin.net)
     banks: dict[str, list[str]] = {}
-    for ref, nets in joined.items():
-        if (
-            (
-                passive_kind(
-                    design.components[ref].lib_id, design.components[ref].params
-                )
-                or ("", "")
-            )[0]
-            == "C"
-            and net in nets
-            and len(nets) == 2
-            and (nets - {net}) <= grounds
-        ):
-            banks.setdefault(next(iter(nets - {net})), []).append(ref)
+    for ref, ground in _capacitors_to_ground(grounded, net).items():
+        banks.setdefault(ground, []).append(ref)
     capacitors = [ref for refs in banks.values() for ref in refs]
     if not capacitors:
         return RequirementResult(
@@ -2734,6 +2718,28 @@ def _boost_loading(
             where,
         )
     return RequirementResult(-1, kind, "pass", summary, results=results, where=where)
+
+
+def _capacitors_to_ground(grounded: Grounded, net: str) -> dict[str, str]:
+    """Each capacitor between a net and a ground, with the ground it stands on."""
+    design = grounded.design
+    grounds = {name for name, item in design.nets.items() if item.role == "ground"}
+    joined: dict[str, set[str]] = {}
+    for pin in grounded.pins:
+        joined.setdefault(pin.ref, set()).add(pin.net)
+    found: dict[str, str] = {}
+    for ref, nets in joined.items():
+        part = design.components[ref]
+        kind = passive_kind(part.lib_id, part.params)
+        if (
+            kind is not None
+            and kind[0] == "C"
+            and net in nets
+            and len(nets) == 2
+            and nets - {net} <= grounds
+        ):
+            found[ref] = next(iter(nets - {net}))
+    return found
 
 
 def _cap_stability_inputs(
@@ -3097,22 +3103,7 @@ def _stability(
             ],
             where,
         )
-    grounds = {name for name, item in design.nets.items() if item.role == "ground"}
-    joined: dict[str, set[str]] = {}
-    for pin in grounded.pins:
-        joined.setdefault(pin.ref, set()).add(pin.net)
-    capacitors = [
-        c
-        for c, nets in joined.items()
-        if (
-            passive_kind(design.components[c].lib_id, design.components[c].params)
-            or ("", "")
-        )[0]
-        == "C"
-        and net in nets
-        and len(nets) == 2
-        and nets - {net} <= grounds
-    ]
+    capacitors = list(_capacitors_to_ground(grounded, net))
     if not capacitors:
         return RequirementResult(
             -1,
@@ -4027,22 +4018,7 @@ def _ripple(
             ],
             where,
         )
-    grounds = {name for name, item in design.nets.items() if item.role == "ground"}
-    joined: dict[str, set[str]] = {}
-    for pin in grounded.pins:
-        joined.setdefault(pin.ref, set()).add(pin.net)
-    capacitors = [
-        ref
-        for ref, nets in joined.items()
-        if (
-            passive_kind(design.components[ref].lib_id, design.components[ref].params)
-            or ("", "")
-        )[0]
-        == "C"
-        and net in nets
-        and len(nets) == 2
-        and (nets - {net}) <= grounds
-    ]
+    capacitors = list(_capacitors_to_ground(grounded, net))
     if len(capacitors) != 1:
         return _unverified(
             index,

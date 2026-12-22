@@ -101,7 +101,7 @@ from kairo.library.kinds import (
 )
 from kairo.units import QuantityError, parse_quantity
 from kairo.verify.remark import Remark
-from kairo.verify.slips import find_slips
+from kairo.verify.slips import FEEDBACK_PINS, find_slips
 
 I2C = "NXP UM10204, I2C-bus specification, section 3.1.1"
 FLOATING = "TI SCBA004, Implications of Slow or Floating CMOS Inputs"
@@ -142,8 +142,6 @@ PARTIAL_POWER = (
 
 #: Pin names that mark an I2C line. Matched whole, without regard to case.
 _I2C_NAMES = frozenset({"SDA", "SCL"})
-#: Pin names that mark a regulator's feedback input. Matched whole.
-_FEEDBACK_NAMES = frozenset({"FB", "VFB", "ADJ", "FEEDBACK"})
 #: Pin names that mark a USB data line.
 _USB_DATA = frozenset({"D+", "D-", "DP", "DM", "DN"})
 #: A word of a pin's name that marks a UART's transmit or receive line:
@@ -500,7 +498,7 @@ def review_design(grounded: Grounded) -> Review:
                 )
 
         for pin in (p for net in sorted(supplies) for p in on_net.get(net, [])):
-            if pin.pin.name.upper() not in _FEEDBACK_NAMES:
+            if pin.pin.name.upper() not in FEEDBACK_PINS:
                 continue
             part = design.components[pin.ref]
             rail = design.nets[pin.net].voltage

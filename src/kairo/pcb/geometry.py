@@ -23,6 +23,16 @@ def rotate(x: float, y: float, turn: float) -> Point:
     return (x * math.cos(r) + y * math.sin(r), -x * math.sin(r) + y * math.cos(r))
 
 
+def boxes_overlap(a: Rect, b: Rect) -> bool:
+    """Whether two boxes share any area; boxes that only touch do not."""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def box_area(rect: Rect) -> float:
+    """A box's area."""
+    return (rect[2] - rect[0]) * (rect[3] - rect[1])
+
+
 def point_segment(p: Point, a: Point, b: Point) -> float:
     """The least distance from a point to a segment."""
     dx, dy = b[0] - a[0], b[1] - a[1]

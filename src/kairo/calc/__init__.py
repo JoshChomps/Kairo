@@ -1,6 +1,6 @@
 """Calculations: every number Kairo reports is computed here, from stated inputs."""
 
-from kairo.calc.capacitor import mlcc_effective_capacitance, regulator_stability
+from kairo.calc.capacitor import mlcc_effective_capacitance
 from kairo.calc.catalogue import CATALOGUE, Calculation
 from kairo.calc.engine import calculate, check_limit
 from kairo.calc.interval import Interval
@@ -25,7 +25,6 @@ __all__ = [
     "judge",
     "ldo_thermal",
     "mlcc_effective_capacitance",
-    "regulator_stability",
     "settable",
     "worst_case",
 ]

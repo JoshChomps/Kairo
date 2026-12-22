@@ -14,25 +14,6 @@ from __future__ import annotations
 import math
 
 
-def overshoot_from_damping(zeta: float) -> float:
-    """The overshoot of a second-order step response.
-
-    ``Mp = exp(-pi z / sqrt(1 - z^2))``.
-
-    Args:
-        zeta: The damping ratio, from 0 up to but not including 1.
-
-    Returns:
-        The overshoot as a fraction of the step.
-
-    Raises:
-        ValueError: If the damping ratio is outside that range.
-    """
-    if not 0 <= zeta < 1:
-        raise ValueError("overshoot is defined for a damping ratio from 0 to below 1")
-    return math.exp(-math.pi * zeta / math.sqrt(1 - zeta * zeta))
-
-
 def damping_from_overshoot(fraction: float) -> float:
     """The damping ratio that gives an overshoot: the inverse of the above.
 

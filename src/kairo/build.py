@@ -165,7 +165,7 @@ def build_project(
     for style in styles:
         findings[:], reached[:] = sound, before
         try:
-            drawn = _draw(grounded, index, models, style)
+            drawn = draw(grounded, index, models, style)
         except WriterError as exc:
             findings.append(Finding("L2", "E_CANNOT_DRAW", "error", str(exc)))
             refused = f"it could not be drawn: {exc}"
@@ -204,8 +204,15 @@ def build_project(
 
 
 @dataclass(frozen=True, slots=True)
-class _Drawn:
-    """A design as drawn: its root sheet, any others, and what they hold."""
+class Drawn:
+    """A design as drawn: its root sheet, any others, and what they hold.
+
+    Attributes:
+        text: The root sheet's text.
+        sheets: Each other file's text by name; none for a one-sheet design.
+        net_names: The name KiCad's netlist gives each of the design's nets.
+        findings: What the writer and the layout check found.
+    """
 
     text: str
     sheets: Mapping[str, str]
@@ -213,16 +220,29 @@ class _Drawn:
     findings: tuple[Finding, ...]
 
 
-def _draw(
+def draw(
     grounded: Grounded,
     index: LibraryIndex,
     models: ModelRegistry | None,
     style: Style,
-) -> _Drawn:
-    """Draw a design, on the sheets it names or on one, and check the layout."""
+) -> Drawn:
+    """Draw a design, on the sheets it names or on one, and check the layout.
+
+    Args:
+        grounded: The design, grounded.
+        index: The library index it was grounded against.
+        models: The models folder, as for `write_schematic`.
+        style: How the sheets are drawn.
+
+    Returns:
+        The drawing.
+
+    Raises:
+        WriterError: If a sheet cannot be drawn.
+    """
     if grounded.design.sheets:
         project = write_project(grounded, index, models=models, style=style)
-        return _Drawn(
+        return Drawn(
             project.files[project.root],
             {n: text for n, text in project.files.items() if n != project.root},
             project.net_names,
@@ -232,7 +252,7 @@ def _draw(
             ),
         )
     written = write_schematic(grounded, index, models=models, style=style)
-    return _Drawn(
+    return Drawn(
         written.text,
         {},
         written.net_names,
@@ -247,7 +267,7 @@ def style_of(schematic: str) -> Style:
 
 def _check(
     grounded: Grounded,
-    drawn: _Drawn,
+    drawn: Drawn,
     cli: KicadCli,
     name_of_root: str,
     reached: list[str],
@@ -360,7 +380,7 @@ def verify_project(
     reached.append("L2")
     findings += check_structure(grounded)
     try:
-        drawn = _draw(grounded, index, models, "wired")
+        drawn = draw(grounded, index, models, "wired")
     except WriterError as exc:
         findings.append(Finding("L2", "E_CANNOT_DRAW", "error", str(exc)))
         return make_report(findings, reached)
@@ -377,7 +397,7 @@ def verify_project(
         )
         return make_report(findings, reached)
     if style_of(on_disk) == "labels" and not design.sheets:
-        drawn = _draw(grounded, index, models, "labels")
+        drawn = draw(grounded, index, models, "labels")
     if on_disk != drawn.text:
         findings.append(
             Finding(

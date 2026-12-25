@@ -23,7 +23,6 @@ from kairo.text_placement import Label, Part, Problem, Rules, Score, Side, solve
 from kairo.text_placement.geometry import Box as PlacerBox
 from kairo.text_placement.kicad_text import (
     DEFAULT_SIZE,
-    REACH,
     text_height,
     text_length,
 )
@@ -194,7 +193,11 @@ def label_box(
     x, y = at
     dx, dy = step
     if framed:
-        before, after = REACH * size + 0.3, REACH * size + 0.3
+        # Measured on KiCad 10.0.7 from kicad-cli's SVG of 168 labels, every
+        # shape and direction: a global label's frame stands 1.27 mm to each
+        # side at the default size, so on pins 2.54 mm apart two share an edge,
+        # and a sheet's port, frame and text, reaches 1.14 mm.
+        before = after = size
     else:
         # Measured for bottom-justified text: the ink reaches 1.47 sizes to
         # the side the text stands on and 0.06 to the other.

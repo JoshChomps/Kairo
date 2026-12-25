@@ -1415,6 +1415,8 @@ class DesignTools:
             result. A draft returns the wiring and any pin that did not
             resolve.
         """
+        from kairo.build import draw
+
         parsed = self._design(design, draft=draft)
         findings: list[Finding] = []
         reached = ["L1"]
@@ -1439,15 +1441,24 @@ class DesignTools:
         findings += check_structure(grounded)
         preview: dict[str, Any] | None = None
         try:
-            written = write_schematic(grounded, self._index(), models=self._models())
+            if parsed.sheets:
+                # As the build draws it. The build has no second way to draw
+                # several sheets, so what is wrong here stops it too.
+                sheets = draw(grounded, self._index(), self._models(), "wired")
+                findings += sheets.findings
+            else:
+                # Drawn with labels only, to know the design can be drawn at
+                # all: where the texts of this sheet stand says nothing of the
+                # wired sheet the build draws.
+                written = write_schematic(
+                    grounded, self._index(), models=self._models()
+                )
+                findings += [f for f in written.findings if f.code != "W_TEXT_NO_SPOT"]
         except WriterError as exc:
             findings.append(Finding("L2", "E_CANNOT_DRAW", "error", str(exc)))
         else:
-            # Drawn with labels only, to know the design can be drawn at all:
-            # where the texts of this sheet stand says nothing of the wired
-            # sheet the build draws.
-            findings += [f for f in written.findings if f.code != "W_TEXT_NO_SPOT"]
             preview = {
+                **({"sheets": list(parsed.sheets)} if parsed.sheets else {}),
                 "parts": len(parsed.components),
                 "nets": len(parsed.connections),
                 "connected_pins": len(grounded.pins),
@@ -1705,8 +1716,10 @@ class DesignTools:
 
         try:
             grounded = ground(design, self._index())
-            names = write_schematic(
-                grounded, self._index(), models=self._models()
+            # A net's name in KiCad says which sheet it is on.
+            write = write_project if design.sheets else write_schematic
+            names = write(
+                grounded, self._index(), models=self._models(), style="labels"
             ).net_names
         except (GroundingError, WriterError) as exc:
             return {"status": "unavailable", "why": str(exc)}
